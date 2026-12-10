@@ -44,6 +44,7 @@ class DispatchResult:
     reason: str | None = None
     desired_provider: str | None = None
     desired_model: str | None = None
+    resume_allowed: bool = False
 
 
 class RuntimeDispatchGuard:
@@ -73,7 +74,12 @@ class RuntimeDispatchGuard:
     def manages(self, channel_key: ChannelKey) -> bool:
         return channel_key[0] == self.managed_chat_id and channel_key[1] is not None
 
-    async def prepare(self, channel_key: ChannelKey) -> DispatchResult:
+    async def prepare(
+        self,
+        channel_key: ChannelKey,
+        *,
+        resume_session_id: str | None = None,
+    ) -> DispatchResult:
         if not self.manages(channel_key):
             return DispatchResult(DispatchDecision.ALLOW)
         thread_id = channel_key[1]
@@ -88,6 +94,8 @@ class RuntimeDispatchGuard:
             "chat_id": channel_key[0],
             "thread_id": thread_id,
         }
+        if resume_session_id is not None:
+            payload["resume_session_id"] = resume_session_id
         response = await self._request(payload)
         if response.get("ok") is not True:
             error = response.get("error")
@@ -117,6 +125,7 @@ class RuntimeDispatchGuard:
             else None
         )
         desired_model = desired.get("model") if isinstance(desired, dict) else None
+        resume_allowed = response.get("resume_allowed") is True
         if not isinstance(desired_provider, str) or not desired_provider:
             raise RuntimeDispatchError("Runtime returned an invalid desired provider")
         if not isinstance(desired_model, str) or not desired_model:
@@ -127,6 +136,7 @@ class RuntimeDispatchGuard:
             reason=str(reason) if isinstance(reason, str) else None,
             desired_provider=desired_provider,
             desired_model=desired_model,
+            resume_allowed=resume_allowed,
         )
 
     async def _request(self, payload: dict[str, Any]) -> dict[str, Any]:

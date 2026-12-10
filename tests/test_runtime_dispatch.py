@@ -44,10 +44,12 @@ async def test_runtime_dispatch_decodes_recycle_and_rejects_deny(tmp_path: Path)
             "desired": {"provider": "codex", "model": "gpt-new"},
         }
     )
-    result = await guard.prepare((-1001, 42))
+    result = await guard.prepare((-1001, 42), resume_session_id="saved-session")
     assert result.decision is DispatchDecision.RECYCLE_REQUIRED
     assert result.desired_provider == "codex"
     assert result.desired_model == "gpt-new"
+    assert result.resume_allowed is False
+    assert guard._request.await_args.args[0]["resume_session_id"] == "saved-session"
 
     guard._request = AsyncMock(  # type: ignore[method-assign]
         return_value={"ok": True, "decision": "DENY", "reason": "unsafe"}
@@ -88,6 +90,7 @@ async def test_ensure_exec_mode_waits_then_recycles_before_allowing_prompt() -> 
                     DispatchDecision.RECYCLE_REQUIRED,
                     desired_provider="codex",
                     desired_model="gpt-new",
+                    resume_allowed=True,
                 ),
             ]
         ),
@@ -112,6 +115,7 @@ async def test_ensure_exec_mode_waits_then_recycles_before_allowing_prompt() -> 
         ANY,
         model_override="gpt-new",
         provider_override="codex",
+        fresh_start=False,
     )
     source.answer.assert_awaited_once()
 
@@ -124,6 +128,7 @@ async def test_ensure_exec_mode_resumes_retired_saved_session() -> None:
                 DispatchDecision.START_REQUIRED,
                 desired_provider="codex",
                 desired_model="gpt-new",
+                resume_allowed=True,
             )
         ),
         runtime_dispatch_wait_timeout_seconds=10.0,
@@ -142,7 +147,49 @@ async def test_ensure_exec_mode_resumes_retired_saved_session() -> None:
     )
 
     assert ready is True
-    manager.recycle.assert_awaited_once()
+    manager.recycle.assert_awaited_once_with(
+        (-1001, 42),
+        ANY,
+        model_override="gpt-new",
+        provider_override="codex",
+        fresh_start=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_ensure_exec_mode_starts_fresh_when_saved_session_account_changed() -> None:
+    manager = SimpleNamespace(
+        prepare_runtime_dispatch=AsyncMock(
+            return_value=DispatchResult(
+                DispatchDecision.START_REQUIRED,
+                desired_provider="codex",
+                desired_model="gpt-new",
+                resume_allowed=False,
+            )
+        ),
+        runtime_dispatch_wait_timeout_seconds=10.0,
+        recycle=AsyncMock(return_value=True),
+        has_session_state=lambda _key: True,
+        is_active=lambda _key: True,
+    )
+    source = SimpleNamespace(message_id=9, answer=AsyncMock())
+
+    ready = await ensure_exec_mode_ready(
+        (-1001, 42),
+        SimpleNamespace(),
+        manager,
+        SimpleNamespace(),
+        source,
+    )
+
+    assert ready is True
+    manager.recycle.assert_awaited_once_with(
+        (-1001, 42),
+        ANY,
+        model_override="gpt-new",
+        provider_override="codex",
+        fresh_start=True,
+    )
 
 
 @pytest.mark.asyncio
@@ -210,6 +257,60 @@ async def test_runtime_recycle_switches_provider_without_reusing_foreign_session
         channel_key=channel_key,
         provider="claude",
     )
+    session_manager.clear_provider_session.assert_awaited_once_with(channel_key)
+
+
+@pytest.mark.asyncio
+async def test_runtime_recycle_fresh_start_drops_same_provider_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = TmuxManager(tmp_path / "sessions")
+    channel_key = (-1001, 42)
+    old_session_id = "01a14985-de09-7190-bc15-4c4c258f60b0"
+    state = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path / "sessions" / "cc-n1001-42"),
+        session_id=old_session_id,
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config=str(tmp_path / "old-mcp.json"),
+        chat_id=-1001,
+        offset=123,
+        runner_version="codex-tui-v1",
+        provider="codex",
+        model="gpt-old",
+        transcript_path=str(tmp_path / "codex-rollout.jsonl"),
+        base_mcp_config=str(tmp_path / "base-mcp.json"),
+    )
+    manager._sessions[channel_key] = state
+    monkeypatch.setattr(manager, "close_buffer", AsyncMock())
+    monkeypatch.setattr(manager, "_spawn_tmux", AsyncMock())
+    monkeypatch.setattr(
+        manager,
+        "_ensure_runtime_mcp_config",
+        Mock(return_value=str(tmp_path / "runtime-mcp.json")),
+    )
+    monkeypatch.setattr(manager, "_transcript_path_for_state", Mock(return_value=None))
+    session_manager = SimpleNamespace(clear_provider_session=AsyncMock())
+
+    recycled = await manager.recycle(
+        channel_key,
+        session_manager,
+        provider_override="codex",
+        model_override="gpt-new",
+        fresh_start=True,
+    )
+
+    assert recycled is True
+    current = manager._sessions[channel_key]
+    assert current.session_id is None
+    assert current.transcript_path is None
+    assert current.offset == 0
+    assert current.model == "gpt-new"
+    manager._spawn_tmux.assert_awaited_once()
+    startup_cmd = manager._spawn_tmux.await_args.kwargs["startup_cmd"]
+    assert "resume" not in startup_cmd
     session_manager.clear_provider_session.assert_awaited_once_with(channel_key)
 
 

@@ -297,6 +297,7 @@ async def ensure_exec_mode_ready(
                         session_manager,
                         model_override=dispatch.desired_model,
                         provider_override=dispatch.desired_provider,
+                        fresh_start=not dispatch.resume_allowed,
                     )
                     if not resumed:
                         raise RuntimeDispatchError("Runtime requested a session replacement")

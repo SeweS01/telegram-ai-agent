@@ -369,7 +369,11 @@ class TmuxManager:
     async def prepare_runtime_dispatch(self, channel_key: ChannelKey) -> DispatchResult | None:
         if self._runtime_dispatch_guard is None:
             return None
-        return await self._runtime_dispatch_guard.prepare(channel_key)
+        state = self._sessions.get(channel_key)
+        return await self._runtime_dispatch_guard.prepare(
+            channel_key,
+            resume_session_id=state.session_id if state is not None else None,
+        )
 
     @property
     def runtime_dispatch_wait_timeout_seconds(self) -> float:
@@ -3084,6 +3088,7 @@ class TmuxManager:
         *,
         model_override: str | None = None,
         provider_override: str | None = None,
+        fresh_start: bool = False,
     ) -> bool:
         """Restart the current tmux runtime and clean its MCP processes.
 
@@ -3124,6 +3129,10 @@ class TmuxManager:
                 candidate.runner_version = (
                     "codex-tui-v1" if candidate.provider == "codex" else "claude-tui-v1"
                 )
+            elif fresh_start:
+                candidate.session_id = None
+                candidate.transcript_path = None
+                candidate.offset = 0
             if model_override is not None:
                 candidate.model = model_override
             candidate.base_mcp_config = self._effective_base_mcp_config(
@@ -3200,16 +3209,18 @@ class TmuxManager:
             self._sessions[channel_key] = state
             self._modal_alerted_channels.discard(channel_key)
             self._save_state()
-            if provider_changed:
+            if provider_changed or fresh_start:
                 clear_provider = getattr(session_manager, "clear_provider_session", None)
                 if clear_provider is not None:
                     await clear_provider(channel_key)
             logger.info(
-                "Recycled tmux session %s for channel %s (provider=%s, provider_changed=%s)",
+                "Recycled tmux session %s for channel %s "
+                "(provider=%s, provider_changed=%s, fresh_start=%s)",
                 candidate.session_name,
                 channel_key,
                 candidate.provider,
                 provider_changed,
+                fresh_start,
             )
             return True
 
