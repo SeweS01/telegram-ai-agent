@@ -235,6 +235,14 @@ async def send_to_tmux_if_active(
                 await source_msg.answer(event.content)
 
             await tmux_manager.publish_runtime_terminal(key, runtime_receipt, notify_terminal)
+        elif runtime_receipt is not None and runtime_receipt.state in {"FOLLOWUP", "STEERED"}:
+            # The active turn already owns its progress indicator.
+            if thinking_msg is not None:
+                with contextlib.suppress(TelegramAPIError):
+                    await thinking_msg.delete()
+            if queued_buffer:
+                await tmux_manager.discard_last_buffer(key)
+            return True
         elif runtime_receipt is not None and runtime_receipt.state == "DEFERRED":
             delivered = True
             await source_msg.answer(

@@ -1192,3 +1192,55 @@ async def test_first_managed_input_discovers_file_before_correlation(
     assert order == ["discover", "wait"]
     guard.submit_input.assert_awaited_once()
     legacy.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_runtime_steered_watcher_retains_parent_without_second_publication(
+    tmp_path: Path,
+) -> None:
+    key = (-1001, 42)
+    manager = TmuxManager(tmp_path / "sessions")
+    state = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path),
+        session_id="session",
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+    )
+    pending = ChannelInputResult(
+        "binding-1",
+        "ci-1",
+        "FOLLOWUP",
+        "ENTER_SENT",
+        "-1001:42:700",
+    )
+    terminal = ChannelInputResult(
+        "binding-1",
+        "ci-1",
+        "STEERED",
+        "ENTER_SENT",
+        "-1001:42:700",
+    )
+    state.runtime_receipts = [manager._runtime_receipt_payload(pending)]
+    manager._sessions[key] = state
+    manager.wire_runtime_dispatch_guard(
+        SimpleNamespace(
+            manages=lambda _key: True,
+            input_status=AsyncMock(return_value=terminal),
+            wait_timeout_seconds=1,
+        )
+    )
+    publish = AsyncMock(return_value=None)
+    manager._runtime_event_callbacks[key] = publish
+    parent = ChannelInputResult(
+        "binding-1", "ci-parent", "RUNNING", "ENTER_SENT", "-1001:42:699", provider_turn_id="parent"
+    )
+    state.runtime_receipts.insert(0, manager._runtime_receipt_payload(parent))
+    await asyncio.wait_for(manager._watch_runtime_receipt(key, "ci-1"), 2)
+    manager._remember_runtime_receipt(key, terminal)
+    assert [r["input_id"] for r in state.runtime_receipts] == ["ci-parent"]
+    publish.assert_not_awaited()

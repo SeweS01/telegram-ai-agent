@@ -511,9 +511,15 @@ class TmuxManager:
             turn = prior.get("provider_turn_id")
             if turn is not None and turn != receipt.provider_turn_id:
                 return
+            if receipt.state == "STEERED":
+                # Only the parent receipt publishes this turn's result.
+                self._forget_runtime_receipt(channel_key, receipt.input_id)
+                return
             for key in ("state", "delivery_state", "provider_turn_id", "result_sha256", "detail"):
                 prior[key] = payload[key]
         else:
+            if receipt.state == "STEERED":
+                return
             # A status-less duck-typed guard is supported only for historical
             # test/embedding compatibility.  It may map the next turn after a
             # preceding exact receipt, but a lone missing-id receipt never
@@ -670,6 +676,8 @@ class TmuxManager:
                 ):
                     return
                 self._remember_runtime_receipt(channel_key, current)
+                if current.state == "STEERED":
+                    return
                 if current.state in {"FAILED", "CANCELLED", "UNKNOWN"}:
                     callback = self._runtime_callback_for_channel(channel_key)
                     if callback is not None and await self.publish_runtime_terminal(
@@ -3142,6 +3150,8 @@ class TmuxManager:
                         return ""
                 if runtime_receipt is not None:
                     runtime_receipt = await self.wait_runtime_channel_delivery(runtime_receipt)
+                    if runtime_receipt.state in {"FOLLOWUP", "STEERED"}:
+                        return ""
                     if runtime_receipt.state in {"DEFERRED", "QUEUED"}:
                         ret = on_event(
                             StreamEvent(

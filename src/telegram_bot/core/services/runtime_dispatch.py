@@ -183,6 +183,7 @@ class RuntimeDispatchGuard:
                 "source_kind": "TELEGRAM",
                 "source_event_id": source_event_id,
                 "input": input_text,
+                "allow_followup": True,
                 "metadata": metadata or {},
             }
         )
