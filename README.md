@@ -193,6 +193,10 @@ Notes:
   from routing a new prompt to the previous process. For managed topics, the
   guard then hands the exact Telegram event and normalized prompt to Runtime's
   durable single-writer queue; Telegram Agent does not also write it to tmux.
+  Runtime status binds the receipt to one provider turn. Transcript progress and
+  final output from any other managed owner are suppressed, while rejected,
+  cancelled, or ambiguous receipts are shown for that exact Telegram source and
+  are never resent automatically.
 
 Run in the foreground:
 

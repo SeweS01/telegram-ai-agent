@@ -224,9 +224,33 @@ async def send_to_tmux_if_active(
             if actor_id is not None
             else None
         )
-        delivered = (
-            True if runtime_receipt is not None else await tmux_manager.send_direct(key, prompt)
-        )
+        if runtime_receipt is not None and runtime_receipt.state in {
+            "FAILED",
+            "CANCELLED",
+            "UNKNOWN",
+        }:
+            delivered = False
+            await source_msg.answer(
+                t(
+                    "ui.runtime_channel_terminal",
+                    state=runtime_receipt.state,
+                    delivery_state=runtime_receipt.delivery_state,
+                )
+            )
+        elif runtime_receipt is not None and runtime_receipt.state == "DEFERRED":
+            delivered = True
+            await source_msg.answer(
+                t(
+                    "ui.runtime_channel_pending",
+                    state=runtime_receipt.state,
+                    delivery_state=runtime_receipt.delivery_state,
+                ),
+                disable_notification=True,
+            )
+        else:
+            delivered = (
+                True if runtime_receipt is not None else await tmux_manager.send_direct(key, prompt)
+            )
     except RuntimeDispatchError as exc:
         logger.error("Runtime channel input blocked %s msg=%d: %s", key, msg_id, exc)
         delivered = False

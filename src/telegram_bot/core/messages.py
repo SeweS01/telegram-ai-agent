@@ -58,6 +58,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ui.runtime_dispatch_failed": (
             "❌ The runtime couldn't confirm the selected configuration. The message was not sent."
         ),
+        "ui.runtime_channel_terminal": (
+            "⚠️ Runtime recorded this exact message as {state}/{delivery_state}. "
+            "It was not resent automatically."
+        ),
+        "ui.runtime_channel_pending": (
+            "⏳ Runtime durably accepted this exact message as {state}/{delivery_state}. "
+            "It is still queued; do not resend it."
+        ),
         "ui.engine_starting": (
             "🔄 {engine} is starting up — please wait a few seconds before sending."
         ),
@@ -339,6 +347,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ui.runtime_switch_waiting": ("⏳ Жду завершения текущей задачи, затем переключу runtime."),
         "ui.runtime_dispatch_failed": (
             "❌ Runtime не подтвердил выбранную конфигурацию. Сообщение не отправлено."
+        ),
+        "ui.runtime_channel_terminal": (
+            "⚠️ Runtime зафиксировал именно это сообщение как {state}/{delivery_state}. "
+            "Автоматической повторной отправки не было."
+        ),
+        "ui.runtime_channel_pending": (
+            "⏳ Runtime надёжно принял именно это сообщение как {state}/{delivery_state}. "
+            "Оно ещё в очереди; повторно не отправляйте."
         ),
         "ui.engine_starting": (
             "🔄 {engine} запускается — подожди несколько секунд перед отправкой."

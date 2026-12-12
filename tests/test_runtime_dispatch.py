@@ -13,6 +13,7 @@ from telegram_bot.core.services.runtime_dispatch import (
     RuntimeDispatchError,
     RuntimeDispatchGuard,
 )
+from telegram_bot.core.services.tail_runner import TailRunner
 from telegram_bot.core.services.tmux_manager import TmuxManager, TmuxSessionState
 
 
@@ -221,6 +222,154 @@ async def test_active_managed_topic_never_uses_legacy_send_direct() -> None:
         prompt="exact prompt",
     )
     manager.send_direct.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_runtime_status_retains_exact_provider_turn_and_result(tmp_path: Path) -> None:
+    guard = RuntimeDispatchGuard(
+        socket_path=tmp_path / "runtime.sock",
+        agent_instance_id="agent-1",
+        managed_chat_id=-1001,
+        wait_timeout_seconds=10,
+    )
+    guard._request = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "ok": True,
+            "binding_id": "binding-42",
+            "input_id": "ci-1",
+            "state": "COMPLETED",
+            "delivery_state": "ENTER_SENT",
+            "source_event_id": "-1001:42:700",
+            "provider_turn_id": "provider-telegram",
+            "result_sha256": "sha256:result",
+        }
+    )
+    status = await guard.input_status(
+        ChannelInputResult(
+            "binding-42",
+            "ci-1",
+            "RUNNING",
+            "ENTER_SENT",
+            "-1001:42:700",
+        )
+    )
+    assert status.provider_turn_id == "provider-telegram"
+    assert status.result_sha256 == "sha256:result"
+
+
+@pytest.mark.asyncio
+async def test_managed_tail_publishes_only_receipt_owned_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key = (-1001, 42)
+    path = tmp_path / "rollout.jsonl"
+    rows = []
+    for turn, answer in (("caz-owned", "CAZ-only"), ("telegram-owned", "Telegram-only")):
+        rows.extend(
+            [
+                {"type": "turn_context", "payload": {"turn_id": turn}},
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "agent_message",
+                        "phase": "final_answer",
+                        "message": answer,
+                    },
+                },
+                {
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "task_complete",
+                        "turn_id": turn,
+                        "last_agent_message": answer,
+                    },
+                },
+            ]
+        )
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    manager = TmuxManager(tmp_path / "sessions")
+    manager._sessions[key] = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path),
+        session_id="session",
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+        transcript_path=str(path),
+    )
+    receipt = ChannelInputResult(
+        "binding-1",
+        "ci-telegram",
+        "RUNNING",
+        "ENTER_SENT",
+        "-1001:42:700",
+        provider_turn_id="telegram-owned",
+    )
+    manager.wire_runtime_dispatch_guard(
+        SimpleNamespace(
+            manages=lambda _key: True,
+            submit_input=AsyncMock(return_value=receipt),
+            wait_timeout_seconds=10,
+        )
+    )
+    monkeypatch.setattr(manager, "_save_state", lambda: None)
+
+    async def bounded_tail(self: TailRunner) -> tuple[str, str | None]:
+        await self._process_lines(self._read_new_lines())
+        while not self._event_queue.empty():
+            event = self._event_queue.get_nowait()
+            if hasattr(event, "type"):
+                await self._on_event(event)
+        return "", "session"
+
+    monkeypatch.setattr(TailRunner, "run", bounded_tail)
+    results: list[tuple[str | None, str]] = []
+
+    async def publish(event: object) -> None:
+        if getattr(event, "type", None) == "result_message":
+            results.append((getattr(event, "turn_id", None), getattr(event, "content", "")))
+
+    await manager.send_stream(
+        key,
+        "Telegram question",
+        publish,
+        source_event_id="-1001:42:700",
+        source_actor_id=9001,
+    )
+    assert results == [("telegram-owned", "Telegram-only")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["FAILED", "CANCELLED", "UNKNOWN"])
+async def test_active_managed_topic_reports_non_success_receipt(state: str) -> None:
+    receipt = ChannelInputResult(
+        "binding-42",
+        "ci-1",
+        state,
+        "AMBIGUOUS" if state == "UNKNOWN" else "REJECTED",
+        "-1001:42:700",
+    )
+    manager = SimpleNamespace(
+        is_active=lambda _key: True,
+        is_tailing=lambda _key: True,
+        is_processing=lambda _key: True,
+        get_topic_config=lambda: None,
+        runtime_manages=lambda _key: True,
+        submit_runtime_channel_input=AsyncMock(return_value=receipt),
+        send_direct=AsyncMock(),
+    )
+    source = SimpleNamespace(
+        message_id=700,
+        chat=SimpleNamespace(id=-1001),
+        from_user=SimpleNamespace(id=9001),
+        answer=AsyncMock(),
+    )
+    assert await send_to_tmux_if_active((-1001, 42), "question", source, manager)
+    manager.send_direct.assert_not_awaited()
+    source.answer.assert_awaited_once()
 
 
 @pytest.mark.asyncio

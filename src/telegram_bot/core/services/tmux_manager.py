@@ -409,12 +409,45 @@ class TmuxManager:
             raise RuntimeDispatchError("Runtime dispatch guard disappeared")
         deadline = asyncio.get_running_loop().time() + self.runtime_dispatch_wait_timeout_seconds
         current = receipt
-        while current.state == "DEFERRED":
+        while current.state in {"DEFERRED", "QUEUED"} or (
+            current.state in {"RUNNING", "COMPLETED"}
+            and current.provider_turn_id is None
+            and hasattr(self._runtime_dispatch_guard, "input_status")
+        ):
             if asyncio.get_running_loop().time() >= deadline:
-                raise RuntimeDispatchError("Runtime channel input deferral timed out")
+                return current
             await asyncio.sleep(0.5)
             current = await self._runtime_dispatch_guard.input_status(current)
         return current
+
+    @staticmethod
+    def _latest_codex_turn_id(path: Path) -> str | None:
+        """Return the last ordered Codex turn boundary from a transcript.
+
+        Exact Runtime v2 receipts carry ``provider_turn_id``. This fallback is
+        only used for an already-RUNNING qualified receipt from an embedding
+        guard that omitted the optional field: single-writer ownership makes
+        the last transcript turn the active receipt owner. QUEUED/DEFERRED or
+        terminal receipts never use this fallback.
+        """
+
+        latest: str | None = None
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as stream:
+                for raw in stream:
+                    try:
+                        item = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if item.get("type") != "turn_context":
+                        continue
+                    payload = item.get("payload")
+                    turn_id = payload.get("turn_id") if isinstance(payload, dict) else None
+                    if isinstance(turn_id, str) and turn_id:
+                        latest = turn_id
+        except OSError:
+            return None
+        return latest
 
     @property
     def runtime_dispatch_wait_timeout_seconds(self) -> float:
@@ -2530,8 +2563,21 @@ class TmuxManager:
         cancel_event = asyncio.Event()
         state: TmuxSessionState | None = None
         output_path: Path | None = None
+        runtime_receipt: ChannelInputResult | None = None
+        runtime_owned_turn_id: str | None = None
 
         async def _on_event_with_processing(event: StreamEvent) -> bool | None:
+            if runtime_receipt is not None and event.turn_id != runtime_owned_turn_id:
+                logger.debug(
+                    "TUI_IO: suppress foreign managed event channel=%s "
+                    "receipt=%s expected_turn=%s observed_turn=%s type=%s",
+                    channel_key,
+                    runtime_receipt.input_id,
+                    runtime_owned_turn_id,
+                    event.turn_id,
+                    event.type,
+                )
+                return None
             if event.type == "result":
                 self.clear_processing(channel_key)
                 return None
@@ -2579,7 +2625,6 @@ class TmuxManager:
                     codex_snapshot = CODEX_ADAPTER.capture_tui_transcript_snapshot()
 
                 self._cancel_events[channel_key] = cancel_event
-                runtime_receipt = None
                 if self.runtime_manages(channel_key) and (
                     source_event_id is None or source_actor_id is None
                 ):
@@ -2595,11 +2640,35 @@ class TmuxManager:
                     )
                 if runtime_receipt is not None:
                     runtime_receipt = await self.wait_runtime_channel_delivery(runtime_receipt)
-                    if runtime_receipt.state not in {"QUEUED", "RUNNING", "COMPLETED"}:
-                        raise RuntimeDispatchError(
-                            "Runtime channel input is not safely deliverable: "
-                            f"{runtime_receipt.state}/{runtime_receipt.delivery_state}"
+                    if runtime_receipt.state in {"DEFERRED", "QUEUED"}:
+                        ret = on_event(
+                            StreamEvent(
+                                "result_message",
+                                t(
+                                    "ui.runtime_channel_pending",
+                                    state=runtime_receipt.state,
+                                    delivery_state=runtime_receipt.delivery_state,
+                                ),
+                            )
                         )
+                        if asyncio.iscoroutine(ret):
+                            await ret
+                        return ""
+                    if runtime_receipt.state not in {"QUEUED", "RUNNING", "COMPLETED"}:
+                        ret = on_event(
+                            StreamEvent(
+                                "result_message",
+                                t(
+                                    "ui.runtime_channel_terminal",
+                                    state=runtime_receipt.state,
+                                    delivery_state=runtime_receipt.delivery_state,
+                                ),
+                            )
+                        )
+                        if asyncio.iscoroutine(ret):
+                            await ret
+                        return ""
+                    runtime_owned_turn_id = runtime_receipt.provider_turn_id
                     outcome = _SafeSendOutcome.DELIVERED
                 else:
                     outcome = await self._safe_send_outcome(channel_key, state, prompt)
@@ -2679,6 +2748,14 @@ class TmuxManager:
                 target = state.session_name if state else channel_key
                 logger.warning("No transcript path for %s", target)
                 return ""
+            if runtime_receipt is not None and runtime_owned_turn_id is None:
+                if runtime_receipt.state == "RUNNING" and state.provider == "codex":
+                    runtime_owned_turn_id = self._latest_codex_turn_id(output_path)
+                if runtime_owned_turn_id is None:
+                    raise RuntimeDispatchError(
+                        "Runtime channel receipt has no exact provider turn; "
+                        "foreign transcript output was not published"
+                    )
             _result_text, _new_session_id = await self._tail_until_done(
                 output_path, state, _on_event_with_processing, cancel_event
             )

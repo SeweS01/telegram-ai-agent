@@ -55,6 +55,9 @@ class ChannelInputResult:
     state: str
     delivery_state: str
     source_event_id: str
+    provider_turn_id: str | None = None
+    result_sha256: str | None = None
+    detail: str | None = None
 
 
 class RuntimeDispatchGuard:
@@ -200,6 +203,22 @@ class RuntimeDispatchGuard:
             state=str(response["state"]),
             delivery_state=str(response["delivery_state"]),
             source_event_id=str(response["source_event_id"]),
+            provider_turn_id=(
+                str(response["provider_turn_id"])
+                if isinstance(response.get("provider_turn_id"), str)
+                and response["provider_turn_id"]
+                else None
+            ),
+            result_sha256=(
+                str(response["result_sha256"])
+                if isinstance(response.get("result_sha256"), str) and response["result_sha256"]
+                else None
+            ),
+            detail=(
+                str(response["detail"])
+                if isinstance(response.get("detail"), str) and response["detail"]
+                else None
+            ),
         )
 
     async def input_status(self, receipt: ChannelInputResult) -> ChannelInputResult:
@@ -231,6 +250,22 @@ class RuntimeDispatchGuard:
             state=state,
             delivery_state=delivery_state,
             source_event_id=receipt.source_event_id,
+            provider_turn_id=(
+                str(response["provider_turn_id"])
+                if isinstance(response.get("provider_turn_id"), str)
+                and response["provider_turn_id"]
+                else None
+            ),
+            result_sha256=(
+                str(response["result_sha256"])
+                if isinstance(response.get("result_sha256"), str) and response["result_sha256"]
+                else None
+            ),
+            detail=(
+                str(response["detail"])
+                if isinstance(response.get("detail"), str) and response["detail"]
+                else None
+            ),
         )
 
     async def _request(self, payload: dict[str, Any]) -> dict[str, Any]:
