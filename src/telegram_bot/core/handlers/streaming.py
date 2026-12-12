@@ -230,13 +230,11 @@ async def send_to_tmux_if_active(
             "UNKNOWN",
         }:
             delivered = False
-            await source_msg.answer(
-                t(
-                    "ui.runtime_channel_terminal",
-                    state=runtime_receipt.state,
-                    delivery_state=runtime_receipt.delivery_state,
-                )
-            )
+
+            async def notify_terminal(event: StreamEvent) -> None:
+                await source_msg.answer(event.content)
+
+            await tmux_manager.publish_runtime_terminal(key, runtime_receipt, notify_terminal)
         elif runtime_receipt is not None and runtime_receipt.state == "DEFERRED":
             delivered = True
             await source_msg.answer(

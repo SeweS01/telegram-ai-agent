@@ -348,7 +348,7 @@ async def test_managed_tail_publishes_only_receipt_owned_turn(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state", ["FAILED", "CANCELLED", "UNKNOWN"])
-async def test_active_managed_topic_reports_non_success_receipt(state: str) -> None:
+async def test_active_managed_topic_reports_non_success_receipt(state: str, tmp_path: Path) -> None:
     receipt = ChannelInputResult(
         "binding-42",
         "ci-1",
@@ -356,7 +356,21 @@ async def test_active_managed_topic_reports_non_success_receipt(state: str) -> N
         "AMBIGUOUS" if state == "UNKNOWN" else "REJECTED",
         "-1001:42:700",
     )
+    routes = TmuxManager(tmp_path / "sessions")
+    routes._sessions[(-1001, 42)] = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path),
+        session_id="session",
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+    )
+    routes._remember_runtime_receipt((-1001, 42), receipt)
     manager = SimpleNamespace(
+        publish_runtime_terminal=routes.publish_runtime_terminal,
         is_active=lambda _key: True,
         is_tailing=lambda _key: True,
         is_processing=lambda _key: True,
@@ -510,7 +524,21 @@ async def test_runtime_terminal_watcher_notifies_once_and_removes_route(tmp_path
     sleeper = asyncio.create_task(asyncio.sleep(60))
     manager._runtime_receipt_tasks["ci-1"] = sleeper
 
-    await manager._watch_runtime_receipt(key, "ci-1")
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def publish_once(_event: StreamEvent) -> None:
+        entered.set()
+        await finish.wait()
+
+    publish.side_effect = publish_once
+    watcher = asyncio.create_task(manager._watch_runtime_receipt(key, "ci-1"))
+    await asyncio.wait_for(entered.wait(), 2)
+    competing = AsyncMock()
+    await manager.publish_runtime_terminal(key, terminal, competing)
+    finish.set()
+    await watcher
+    await manager.publish_runtime_terminal(key, terminal, competing)
+    competing.assert_not_awaited()
 
     publish.assert_awaited_once()
     assert state.runtime_receipts == []

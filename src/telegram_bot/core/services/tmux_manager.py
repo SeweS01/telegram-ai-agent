@@ -588,6 +588,56 @@ class TmuxManager:
             return
         self._runtime_receipt_tasks[input_id] = task
 
+    async def publish_runtime_terminal(
+        self,
+        channel_key: ChannelKey,
+        receipt: ChannelInputResult,
+        callback: Callable[[StreamEvent], Awaitable[bool | None] | bool | None],
+    ) -> bool:
+        """Claim before yielding. Only a definite refusal permits another attempt."""
+        state = self._sessions.get(channel_key)
+        if state is None or receipt.state not in {"FAILED", "CANCELLED", "UNKNOWN"}:
+            return True
+        payload = next(
+            (
+                item
+                for item in state.runtime_receipts
+                if item.get("input_id") == receipt.input_id
+                and item.get("binding_id") == receipt.binding_id
+                and item.get("source_event_id") == receipt.source_event_id
+            ),
+            None,
+        )
+        if (
+            payload is None
+            or payload.get("terminal_notice_claimed")
+            or payload.get("terminal_notice_sent")
+        ):
+            return True
+        payload["terminal_notice_claimed"] = True
+        self._save_state()
+        event = StreamEvent(
+            "result_message",
+            t(
+                "ui.runtime_channel_terminal",
+                state=receipt.state,
+                delivery_state=receipt.delivery_state,
+            ),
+        )
+        result = callback(event)
+        if asyncio.iscoroutine(result):
+            result = await result
+        if result is False:
+            payload["terminal_notice_claimed"] = False
+            self._save_state()
+            self._ensure_runtime_receipt_watcher(channel_key, receipt.input_id)
+            return False
+        if self._sessions.get(channel_key) is state and any(
+            item is payload for item in state.runtime_receipts
+        ):
+            self._forget_runtime_receipt(channel_key, receipt.input_id)
+        return True
+
     async def _watch_runtime_receipt(self, channel_key: ChannelKey, input_id: str) -> None:
         try:
             while True:
@@ -622,22 +672,10 @@ class TmuxManager:
                 self._remember_runtime_receipt(channel_key, current)
                 if current.state in {"FAILED", "CANCELLED", "UNKNOWN"}:
                     callback = self._runtime_callback_for_channel(channel_key)
-                    if callback is not None and payload.get("terminal_notice_sent") is not True:
-                        ret = callback(
-                            StreamEvent(
-                                "result_message",
-                                t(
-                                    "ui.runtime_channel_terminal",
-                                    state=current.state,
-                                    delivery_state=current.delivery_state,
-                                ),
-                            )
-                        )
-                        if asyncio.iscoroutine(ret):
-                            ret = await ret
-                        if ret is not False:
-                            self._forget_runtime_receipt(channel_key, input_id)
-                            return
+                    if callback is not None and await self.publish_runtime_terminal(
+                        channel_key, current, callback
+                    ):
+                        return
                     await asyncio.sleep(0.5)
                     continue
                 if current.provider_turn_id is not None:
@@ -3119,18 +3157,7 @@ class TmuxManager:
                             await ret
                         return ""
                     if runtime_receipt.state not in {"QUEUED", "RUNNING", "COMPLETED"}:
-                        ret = on_event(
-                            StreamEvent(
-                                "result_message",
-                                t(
-                                    "ui.runtime_channel_terminal",
-                                    state=runtime_receipt.state,
-                                    delivery_state=runtime_receipt.delivery_state,
-                                ),
-                            )
-                        )
-                        if asyncio.iscoroutine(ret):
-                            await ret
+                        await self.publish_runtime_terminal(channel_key, runtime_receipt, on_event)
                         return ""
                     outcome = _SafeSendOutcome.DELIVERED
                 else:
