@@ -504,29 +504,15 @@ class TmuxManager:
         payload = self._runtime_receipt_payload(receipt)
         if existing_index is not None:
             prior = state.runtime_receipts[existing_index]
-            payload["terminal_notice_sent"] = prior.get("terminal_notice_sent") is True
-            payload["delivery_failed"] = prior.get("delivery_failed") is True
-            payload["delivery_uncertain"] = prior.get("delivery_uncertain") is True
-            prior_unacked = prior.get("unacked_event_keys")
-            payload["unacked_event_keys"] = (
-                [str(value) for value in prior_unacked if isinstance(value, str)]
-                if isinstance(prior_unacked, list)
-                else []
-            )
-            prior_ambiguous = prior.get("ambiguous_event_keys")
-            payload["ambiguous_event_keys"] = (
-                [str(value) for value in prior_ambiguous if isinstance(value, str)]
-                if isinstance(prior_ambiguous, list)
-                else []
-            )
-            prior_acknowledged = prior.get("acknowledged_event_keys")
-            payload["acknowledged_event_keys"] = (
-                [str(value) for value in prior_acknowledged if isinstance(value, str)]
-                if isinstance(prior_acknowledged, list)
-                else []
-            )
-            payload["legacy_fifo_eligible"] = prior.get("legacy_fifo_eligible") is True
-            state.runtime_receipts[existing_index] = payload
+            # A publisher can hold this object across an await. Refresh only
+            # Runtime-owned fields in place, preserving local delivery evidence.
+            if any(prior.get(k) != payload[k] for k in ("binding_id", "source_event_id")):
+                return
+            turn = prior.get("provider_turn_id")
+            if turn is not None and turn != receipt.provider_turn_id:
+                return
+            for key in ("state", "delivery_state", "provider_turn_id", "result_sha256", "detail"):
+                prior[key] = payload[key]
         else:
             # A status-less duck-typed guard is supported only for historical
             # test/embedding compatibility.  It may map the next turn after a
@@ -624,6 +610,15 @@ class TmuxManager:
                 except (RuntimeDispatchError, OSError):
                     await asyncio.sleep(0.5)
                     continue
+                if (
+                    self._sessions.get(channel_key) is not state
+                    or not any(item is payload for item in state.runtime_receipts)
+                    or current.input_id != receipt.input_id
+                    or current.binding_id != receipt.binding_id
+                    or current.source_event_id != receipt.source_event_id
+                    or payload.get("provider_turn_id") not in (None, current.provider_turn_id)
+                ):
+                    return
                 self._remember_runtime_receipt(channel_key, current)
                 if current.state in {"FAILED", "CANCELLED", "UNKNOWN"}:
                     callback = self._runtime_callback_for_channel(channel_key)
@@ -698,6 +693,15 @@ class TmuxManager:
             try:
                 current = await guard.input_status(receipt)
             except (RuntimeDispatchError, OSError, AttributeError):
+                continue
+            if (
+                self._sessions.get(channel_key) is not state
+                or not any(item is payload for item in state.runtime_receipts)
+                or current.input_id != receipt.input_id
+                or current.binding_id != receipt.binding_id
+                or current.source_event_id != receipt.source_event_id
+                or payload.get("provider_turn_id") not in (None, current.provider_turn_id)
+            ):
                 continue
             self._remember_runtime_receipt(channel_key, current)
 
@@ -3066,6 +3070,38 @@ class TmuxManager:
                         actor_id=source_actor_id,
                         prompt=prompt,
                     )
+                codex_discovered = False
+                # A new managed process has no transcript before its first Enter.
+                # Publish the discovered file before waiting for Runtime correlation.
+                if (
+                    runtime_receipt is not None
+                    and runtime_receipt.state == "QUEUED"
+                    and runtime_receipt.delivery_state == "ENTER_SENT"
+                    and needs_codex_discovery
+                    and codex_snapshot is not None
+                ):
+                    try:
+                        await self._locate_codex_transcript_after_send(
+                            state,
+                            snapshot=codex_snapshot,
+                            prompt=prompt,
+                        )
+                        codex_discovered = True
+                    except RuntimeError:
+                        logger.warning("First managed transcript unavailable on %s", channel_key)
+                        ret = on_event(
+                            StreamEvent(
+                                "result_message",
+                                t(
+                                    "ui.runtime_channel_pending",
+                                    state=runtime_receipt.state,
+                                    delivery_state=runtime_receipt.delivery_state,
+                                ),
+                            )
+                        )
+                        if asyncio.iscoroutine(ret):
+                            await ret
+                        return ""
                 if runtime_receipt is not None:
                     runtime_receipt = await self.wait_runtime_channel_delivery(runtime_receipt)
                     if runtime_receipt.state in {"DEFERRED", "QUEUED"}:
@@ -3103,7 +3139,6 @@ class TmuxManager:
                     # _safe_send_and_enter posted an alert; do not start tail.
                     return ""
 
-                codex_discovered = False
                 if outcome is _SafeSendOutcome.UNCERTAIN:
                     if needs_codex_discovery and codex_snapshot is not None:
                         try:

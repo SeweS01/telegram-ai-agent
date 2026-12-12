@@ -1053,3 +1053,114 @@ def test_claude_runtime_metadata_rejects_wrong_session(tmp_path: Path) -> None:
     )
 
     assert manager._transcript_path_for_state(state) == known_path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["ambiguous", "rejected", "accepted"])
+async def test_status_refresh_during_publication(tmp_path: Path, outcome: str) -> None:
+    manager = TmuxManager(tmp_path / "sessions")
+    key = (-1001, 42)
+    state = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path),
+        session_id="session",
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+    )
+    manager._sessions[key] = state
+    receipt = ChannelInputResult(
+        "b", "input", "COMPLETED", "ENTER_SENT", "event", provider_turn_id="turn"
+    )
+    manager.wire_runtime_dispatch_guard(
+        SimpleNamespace(
+            manages=lambda _key: True,
+            input_status=AsyncMock(return_value=receipt),
+            wait_timeout_seconds=1,
+        )
+    )
+    manager._remember_runtime_receipt(key, receipt)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def publish(_event: StreamEvent) -> bool:
+        started.set()
+        await release.wait()
+        if outcome == "ambiguous":
+            raise OSError("unknown outcome")
+        return outcome == "accepted"
+
+    event = StreamEvent("result_message", "body", turn_id="turn")
+    task = asyncio.create_task(manager._runtime_owned_event(key, event, publish))
+    await asyncio.wait_for(started.wait(), 2)
+    manager._remember_runtime_receipt(key, receipt)
+    release.set()
+    if outcome == "ambiguous":
+        with pytest.raises(OSError):
+            await task
+    else:
+        await task
+    restored = parse_state_entry(json.loads(json.dumps(asdict(state)))).state
+    assert restored is not None
+    item = restored.runtime_receipts[0]
+    assert bool(item["ambiguous_event_keys"]) == (outcome == "ambiguous")
+    assert bool(item["unacked_event_keys"]) == (outcome == "rejected")
+    assert bool(item["acknowledged_event_keys"]) == (outcome == "accepted")
+    await manager._runtime_owned_event(
+        key, StreamEvent("turn_end", "", turn_id="turn"), AsyncMock(return_value=True)
+    )
+    assert bool(state.runtime_receipts) == (outcome != "accepted")
+
+
+@pytest.mark.asyncio
+async def test_first_managed_input_discovers_file_before_correlation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = (-1001, 42)
+    manager = TmuxManager(tmp_path / "sessions")
+    state = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path),
+        session_id=None,
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+    )
+    manager._sessions[key] = state
+    queued = ChannelInputResult("b", "input", "QUEUED", "ENTER_SENT", "event")
+    guard = SimpleNamespace(
+        manages=lambda _key: True,
+        submit_input=AsyncMock(return_value=queued),
+        wait_timeout_seconds=1,
+    )
+    manager.wire_runtime_dispatch_guard(guard)
+    order = []
+
+    async def locate(*args: object, **kwargs: object) -> None:
+        order.append("discover")
+        state.session_id = "fresh"
+        state.transcript_path = str(tmp_path / "fresh.jsonl")
+
+    async def wait(_receipt: ChannelInputResult) -> ChannelInputResult:
+        order.append("wait")
+        return queued
+
+    monkeypatch.setattr(manager, "_save_state", lambda: None)
+    monkeypatch.setattr(manager, "_locate_codex_transcript_after_send", locate)
+    monkeypatch.setattr(manager, "wait_runtime_channel_delivery", wait)
+    monkeypatch.setattr(
+        "telegram_bot.core.services.tmux_manager.CODEX_ADAPTER.capture_tui_transcript_snapshot",
+        lambda: object(),
+    )
+    legacy = AsyncMock()
+    monkeypatch.setattr(manager, "_safe_send_outcome", legacy)
+    await manager.send_stream(key, "first", AsyncMock(), source_event_id="event", source_actor_id=2)
+    assert order == ["discover", "wait"]
+    guard.submit_input.assert_awaited_once()
+    legacy.assert_not_awaited()

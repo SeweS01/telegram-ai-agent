@@ -569,3 +569,11 @@ launching useful services in my Telegram channel:
 ## License
 
 MIT
+
+### Managed delivery receipts
+
+For Runtime-managed topics a status refresh updates the same receipt object
+while Telegram publication is in flight. Late responses cannot recreate a
+removed receipt or replace a correlated turn. On a new managed session the
+bot discovers the transcript after the first queued Enter and before waiting
+for Runtime to confirm the exact provider turn. Only Runtime owns native input.
