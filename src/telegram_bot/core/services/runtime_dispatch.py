@@ -1,7 +1,8 @@
 """Optional fail-closed dispatch adapter for ai-agent-runtime.
 
-The adapter sends channel identity only. User prompts never leave the normal
-Telegram Agent -> tmux path through this protocol.
+Preflight sends channel identity only. For a Runtime-managed topic, exact input
+ownership is then transferred to Runtime so Telegram Agent cannot become a
+concurrent second tmux writer.
 """
 
 from __future__ import annotations
@@ -45,6 +46,15 @@ class DispatchResult:
     desired_provider: str | None = None
     desired_model: str | None = None
     resume_allowed: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ChannelInputResult:
+    binding_id: str
+    input_id: str
+    state: str
+    delivery_state: str
+    source_event_id: str
 
 
 class RuntimeDispatchGuard:
@@ -137,6 +147,90 @@ class RuntimeDispatchGuard:
             desired_provider=desired_provider,
             desired_model=desired_model,
             resume_allowed=resume_allowed,
+        )
+
+    async def submit_input(
+        self,
+        channel_key: ChannelKey,
+        *,
+        source_event_id: str,
+        actor_id: int,
+        input_text: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> ChannelInputResult | None:
+        """Transfer exact prompt ownership to Runtime or bypass unmanaged chats."""
+
+        if not self.manages(channel_key):
+            return None
+        thread_id = channel_key[1]
+        if thread_id is None:
+            return None
+        if not source_event_id or not input_text or isinstance(actor_id, bool):
+            raise RuntimeDispatchError("Telegram source identity is incomplete")
+        response = await self._request(
+            {
+                "protocol_major": 1,
+                "protocol_minor": 2,
+                "action": "submit_channel_input",
+                "request_id": str(uuid.uuid4()),
+                "agent_instance_id": self.agent_instance_id,
+                "chat_id": channel_key[0],
+                "thread_id": thread_id,
+                "actor_id": actor_id,
+                "source_kind": "TELEGRAM",
+                "source_event_id": source_event_id,
+                "input": input_text,
+                "metadata": metadata or {},
+            }
+        )
+        if response.get("ok") is not True:
+            error = response.get("error")
+            detail = error.get("detail") if isinstance(error, dict) else None
+            raise RuntimeDispatchError(
+                str(detail) if isinstance(detail, str) else "Runtime rejected channel input"
+            )
+        required = ("binding_id", "input_id", "state", "delivery_state", "source_event_id")
+        if any(not isinstance(response.get(key), str) or not response[key] for key in required):
+            raise RuntimeDispatchError("Runtime returned an invalid channel input receipt")
+        if response["source_event_id"] != source_event_id:
+            raise RuntimeDispatchError("Runtime returned a foreign channel input receipt")
+        return ChannelInputResult(
+            binding_id=str(response["binding_id"]),
+            input_id=str(response["input_id"]),
+            state=str(response["state"]),
+            delivery_state=str(response["delivery_state"]),
+            source_event_id=str(response["source_event_id"]),
+        )
+
+    async def input_status(self, receipt: ChannelInputResult) -> ChannelInputResult:
+        response = await self._request(
+            {
+                "protocol_major": 1,
+                "protocol_minor": 2,
+                "action": "channel_input_status",
+                "request_id": str(uuid.uuid4()),
+                "binding_id": receipt.binding_id,
+                "input_id": receipt.input_id,
+            }
+        )
+        if response.get("ok") is not True:
+            raise RuntimeDispatchError("Runtime channel input status failed")
+        if (
+            response.get("binding_id") != receipt.binding_id
+            or response.get("input_id") != receipt.input_id
+            or response.get("source_event_id") != receipt.source_event_id
+        ):
+            raise RuntimeDispatchError("Runtime returned a foreign channel input status")
+        state = response.get("state")
+        delivery_state = response.get("delivery_state")
+        if not isinstance(state, str) or not isinstance(delivery_state, str):
+            raise RuntimeDispatchError("Runtime returned an invalid channel input status")
+        return ChannelInputResult(
+            binding_id=receipt.binding_id,
+            input_id=receipt.input_id,
+            state=state,
+            delivery_state=delivery_state,
+            source_event_id=receipt.source_event_id,
         )
 
     async def _request(self, payload: dict[str, Any]) -> dict[str, Any]:

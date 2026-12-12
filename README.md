@@ -189,8 +189,10 @@ Notes:
   Timeout bounds every update; cooldown applies only to automatic updates.
 - `AI_AGENT_RUNTIME_SOCKET`, `AI_AGENT_RUNTIME_AGENT_INSTANCE_ID`, and
   `AI_AGENT_RUNTIME_CHAT_ID`: optional all-or-nothing local Runtime dispatch
-  guard. It sends channel identity only and prevents a pending model change
-  from routing a new prompt to the previous process.
+  guard. Preflight sends channel identity and prevents a pending model change
+  from routing a new prompt to the previous process. For managed topics, the
+  guard then hands the exact Telegram event and normalized prompt to Runtime's
+  durable single-writer queue; Telegram Agent does not also write it to tmux.
 
 Run in the foreground:
 

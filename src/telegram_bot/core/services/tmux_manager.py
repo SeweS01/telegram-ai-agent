@@ -64,7 +64,12 @@ from telegram_bot.core.services.providers import (
     CodexTranscriptSnapshot,
     agent_env_prefix,
 )
-from telegram_bot.core.services.runtime_dispatch import DispatchResult, RuntimeDispatchGuard
+from telegram_bot.core.services.runtime_dispatch import (
+    ChannelInputResult,
+    DispatchResult,
+    RuntimeDispatchError,
+    RuntimeDispatchGuard,
+)
 from telegram_bot.core.services.tail_runner import TailRunner
 from telegram_bot.core.services.tmux_modal_watchdog import (
     ModalWatchdog,
@@ -366,6 +371,11 @@ class TmuxManager:
     def wire_runtime_dispatch_guard(self, guard: RuntimeDispatchGuard) -> None:
         self._runtime_dispatch_guard = guard
 
+    def runtime_manages(self, channel_key: ChannelKey) -> bool:
+        return self._runtime_dispatch_guard is not None and self._runtime_dispatch_guard.manages(
+            channel_key
+        )
+
     async def prepare_runtime_dispatch(self, channel_key: ChannelKey) -> DispatchResult | None:
         if self._runtime_dispatch_guard is None:
             return None
@@ -374,6 +384,37 @@ class TmuxManager:
             channel_key,
             resume_session_id=state.session_id if state is not None else None,
         )
+
+    async def submit_runtime_channel_input(
+        self,
+        channel_key: ChannelKey,
+        *,
+        source_event_id: str,
+        actor_id: int,
+        prompt: str,
+    ) -> ChannelInputResult | None:
+        if self._runtime_dispatch_guard is None:
+            return None
+        return await self._runtime_dispatch_guard.submit_input(
+            channel_key,
+            source_event_id=source_event_id,
+            actor_id=actor_id,
+            input_text=prompt,
+        )
+
+    async def wait_runtime_channel_delivery(
+        self, receipt: ChannelInputResult
+    ) -> ChannelInputResult:
+        if self._runtime_dispatch_guard is None:
+            raise RuntimeDispatchError("Runtime dispatch guard disappeared")
+        deadline = asyncio.get_running_loop().time() + self.runtime_dispatch_wait_timeout_seconds
+        current = receipt
+        while current.state == "DEFERRED":
+            if asyncio.get_running_loop().time() >= deadline:
+                raise RuntimeDispatchError("Runtime channel input deferral timed out")
+            await asyncio.sleep(0.5)
+            current = await self._runtime_dispatch_guard.input_status(current)
+        return current
 
     @property
     def runtime_dispatch_wait_timeout_seconds(self) -> float:
@@ -2471,6 +2512,9 @@ class TmuxManager:
         channel_key: ChannelKey,
         prompt: str,
         on_event: Callable[[StreamEvent], Awaitable[bool | None] | bool | None],
+        *,
+        source_event_id: str | None = None,
+        source_actor_id: int | None = None,
     ) -> str:
         """Send user message to persistent CC TUI and tail transcript until done.
 
@@ -2535,7 +2579,30 @@ class TmuxManager:
                     codex_snapshot = CODEX_ADAPTER.capture_tui_transcript_snapshot()
 
                 self._cancel_events[channel_key] = cancel_event
-                outcome = await self._safe_send_outcome(channel_key, state, prompt)
+                runtime_receipt = None
+                if self.runtime_manages(channel_key) and (
+                    source_event_id is None or source_actor_id is None
+                ):
+                    raise RuntimeDispatchError(
+                        "managed Telegram input has no exact source identity"
+                    )
+                if source_event_id is not None and source_actor_id is not None:
+                    runtime_receipt = await self.submit_runtime_channel_input(
+                        channel_key,
+                        source_event_id=source_event_id,
+                        actor_id=source_actor_id,
+                        prompt=prompt,
+                    )
+                if runtime_receipt is not None:
+                    runtime_receipt = await self.wait_runtime_channel_delivery(runtime_receipt)
+                    if runtime_receipt.state not in {"QUEUED", "RUNNING", "COMPLETED"}:
+                        raise RuntimeDispatchError(
+                            "Runtime channel input is not safely deliverable: "
+                            f"{runtime_receipt.state}/{runtime_receipt.delivery_state}"
+                        )
+                    outcome = _SafeSendOutcome.DELIVERED
+                else:
+                    outcome = await self._safe_send_outcome(channel_key, state, prompt)
                 if outcome is _SafeSendOutcome.BLOCKED:
                     # _safe_send_and_enter posted an alert; do not start tail.
                     return ""

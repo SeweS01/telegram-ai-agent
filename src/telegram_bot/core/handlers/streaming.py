@@ -209,7 +209,28 @@ async def send_to_tmux_if_active(
         await tmux_manager.queue_buffer(key, new_buffer)
         queued_buffer = True
 
-    delivered = await tmux_manager.send_direct(key, prompt)
+    actor_id = source_msg.from_user.id if source_msg.from_user is not None else None
+    source_event_id = f"{source_msg.chat.id}:{key[1]}:{source_msg.message_id}"
+    try:
+        if actor_id is None and tmux_manager.runtime_manages(key):
+            raise RuntimeDispatchError("managed Telegram input has no exact actor identity")
+        runtime_receipt = (
+            await tmux_manager.submit_runtime_channel_input(
+                key,
+                source_event_id=source_event_id,
+                actor_id=actor_id,
+                prompt=prompt,
+            )
+            if actor_id is not None
+            else None
+        )
+        delivered = (
+            True if runtime_receipt is not None else await tmux_manager.send_direct(key, prompt)
+        )
+    except RuntimeDispatchError as exc:
+        logger.error("Runtime channel input blocked %s msg=%d: %s", key, msg_id, exc)
+        delivered = False
+        await source_msg.answer(t("ui.runtime_dispatch_failed"))
     if not delivered:
         # Modal-blocked or send-keys failure: the thinking placeholder is
         # a lie (CC never received the prompt). Roll back both the
@@ -893,7 +914,14 @@ async def send_streaming_response(
     try:
         if used_tmux:
             assert tmux_manager is not None
-            response = await tmux_manager.send_stream(channel_key, prompt, on_event)
+            source_actor_id = message.from_user.id if message.from_user is not None else None
+            response = await tmux_manager.send_stream(
+                channel_key,
+                prompt,
+                on_event,
+                source_event_id=f"{message.chat.id}:{channel_key[1]}:{message.message_id}",
+                source_actor_id=source_actor_id,
+            )
             # Sync session_id back so reply-to-resume works
             new_sid = tmux_manager.get_session_id(channel_key)
             if new_sid:

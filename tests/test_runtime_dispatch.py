@@ -5,8 +5,9 @@ from unittest.mock import ANY, AsyncMock, Mock
 
 import pytest
 
-from telegram_bot.core.handlers.streaming import ensure_exec_mode_ready
+from telegram_bot.core.handlers.streaming import ensure_exec_mode_ready, send_to_tmux_if_active
 from telegram_bot.core.services.runtime_dispatch import (
+    ChannelInputResult,
     DispatchDecision,
     DispatchResult,
     RuntimeDispatchError,
@@ -23,7 +24,6 @@ async def test_runtime_dispatch_bypasses_channels_outside_managed_chat(tmp_path:
         managed_chat_id=-1001,
         wait_timeout_seconds=10,
     )
-
     result = await guard.prepare((-1002, 42))
 
     assert result.decision is DispatchDecision.ALLOW
@@ -78,6 +78,149 @@ async def test_runtime_dispatch_maps_claude_code_to_upstream_engine(tmp_path: Pa
 
     assert result.desired_provider == "claude"
     assert result.desired_model == "deepseek-flash"
+
+
+@pytest.mark.asyncio
+async def test_runtime_channel_input_transfers_exact_event_and_replays_status(
+    tmp_path: Path,
+) -> None:
+    guard = RuntimeDispatchGuard(
+        socket_path=tmp_path / "runtime.sock",
+        agent_instance_id="agent-1",
+        managed_chat_id=-1001,
+        wait_timeout_seconds=10,
+    )
+    guard._request = AsyncMock(  # type: ignore[method-assign]
+        side_effect=[
+            {
+                "ok": True,
+                "binding_id": "binding-42",
+                "input_id": "ci-1",
+                "state": "DEFERRED",
+                "delivery_state": "NOT_ATTEMPTED",
+                "source_event_id": "-1001:42:700",
+            },
+            {
+                "ok": True,
+                "binding_id": "binding-42",
+                "input_id": "ci-1",
+                "state": "QUEUED",
+                "delivery_state": "ENTER_SENT",
+                "source_event_id": "-1001:42:700",
+            },
+        ]
+    )
+
+    receipt = await guard.submit_input(
+        (-1001, 42),
+        source_event_id="-1001:42:700",
+        actor_id=9001,
+        input_text="exact prompt",
+        metadata={"kind": "text"},
+    )
+    assert receipt == ChannelInputResult(
+        binding_id="binding-42",
+        input_id="ci-1",
+        state="DEFERRED",
+        delivery_state="NOT_ATTEMPTED",
+        source_event_id="-1001:42:700",
+    )
+    submitted = guard._request.await_args_list[0].args[0]
+    assert submitted["action"] == "submit_channel_input"
+    assert submitted["chat_id"] == -1001
+    assert submitted["thread_id"] == 42
+    assert submitted["actor_id"] == 9001
+    assert submitted["source_event_id"] == "-1001:42:700"
+    assert submitted["input"] == "exact prompt"
+
+    assert receipt is not None
+    status = await guard.input_status(receipt)
+    assert status.state == "QUEUED"
+    assert status.delivery_state == "ENTER_SENT"
+
+
+@pytest.mark.asyncio
+async def test_runtime_channel_input_rejects_foreign_receipt(tmp_path: Path) -> None:
+    guard = RuntimeDispatchGuard(
+        socket_path=tmp_path / "runtime.sock",
+        agent_instance_id="agent-1",
+        managed_chat_id=-1001,
+        wait_timeout_seconds=10,
+    )
+    guard._request = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            "ok": True,
+            "binding_id": "binding-42",
+            "input_id": "ci-foreign",
+            "state": "QUEUED",
+            "delivery_state": "ENTER_SENT",
+            "source_event_id": "-1001:42:other",
+        }
+    )
+
+    with pytest.raises(RuntimeDispatchError, match="foreign"):
+        await guard.submit_input(
+            (-1001, 42),
+            source_event_id="-1001:42:700",
+            actor_id=9001,
+            input_text="exact prompt",
+        )
+
+
+@pytest.mark.asyncio
+async def test_runtime_channel_input_bypasses_unmanaged_chat(tmp_path: Path) -> None:
+    guard = RuntimeDispatchGuard(
+        socket_path=tmp_path / "missing.sock",
+        agent_instance_id="agent-1",
+        managed_chat_id=-1001,
+        wait_timeout_seconds=10,
+    )
+    assert (
+        await guard.submit_input(
+            (-1002, 42),
+            source_event_id="-1002:42:1",
+            actor_id=9001,
+            input_text="unmanaged",
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_active_managed_topic_never_uses_legacy_send_direct() -> None:
+    receipt = ChannelInputResult(
+        binding_id="binding-42",
+        input_id="ci-1",
+        state="DEFERRED",
+        delivery_state="NOT_ATTEMPTED",
+        source_event_id="-1001:42:700",
+    )
+    manager = SimpleNamespace(
+        is_active=lambda _key: True,
+        is_tailing=lambda _key: True,
+        is_processing=lambda _key: True,
+        get_topic_config=lambda: None,
+        runtime_manages=lambda _key: True,
+        submit_runtime_channel_input=AsyncMock(return_value=receipt),
+        send_direct=AsyncMock(return_value=True),
+    )
+    source = SimpleNamespace(
+        message_id=700,
+        chat=SimpleNamespace(id=-1001),
+        from_user=SimpleNamespace(id=9001),
+        answer=AsyncMock(),
+    )
+
+    handled = await send_to_tmux_if_active((-1001, 42), "exact prompt", source, manager)
+
+    assert handled is True
+    manager.submit_runtime_channel_input.assert_awaited_once_with(
+        (-1001, 42),
+        source_event_id="-1001:42:700",
+        actor_id=9001,
+        prompt="exact prompt",
+    )
+    manager.send_direct.assert_not_awaited()
 
 
 @pytest.mark.asyncio
