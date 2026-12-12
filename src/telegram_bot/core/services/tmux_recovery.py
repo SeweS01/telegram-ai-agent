@@ -371,6 +371,7 @@ async def resume_tails(
     a result_message, when a new user message cancels it, or when the
     tmux session dies.
     """
+    manager._resume_runtime_receipt_watchers()
     for channel_key, state in list(manager._sessions.items()):
         # Route through `manager._tmux_alive` so tests that patch it
         # (`patch.object(mgr, "_tmux_alive", ...)`) can simulate transient
@@ -411,15 +412,24 @@ async def run_recovery_tail(
     flag. Intermediate text and final delivery do not clear another turn.
     """
 
+    await manager._prepare_runtime_recovery(channel_key)
+
     async def _on_event_clearing(event: StreamEvent) -> bool | None:
         if event.type == "result":
             manager.clear_processing(channel_key)
             return None
-        ret = on_event(event)
-        if asyncio.iscoroutine(ret):
-            ret = await ret
-        manager.handle_turn_event(channel_key, event)
-        return cast(bool | None, ret)
+        if manager.runtime_manages(channel_key):
+            ret = await manager._runtime_owned_event(channel_key, event, on_event)
+        else:
+            pending_ret = on_event(event)
+            ret = (
+                cast(bool | None, await pending_ret)
+                if asyncio.iscoroutine(pending_ret)
+                else cast(bool | None, pending_ret)
+            )
+        if ret is not False:
+            manager.handle_turn_event(channel_key, event)
+        return ret
 
     try:
         _result_text, _new_session_id = await manager._tail_until_done(

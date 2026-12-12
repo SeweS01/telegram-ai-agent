@@ -1,3 +1,4 @@
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -6,6 +7,7 @@ from unittest.mock import ANY, AsyncMock, Mock
 import pytest
 
 from telegram_bot.core.handlers.streaming import ensure_exec_mode_ready, send_to_tmux_if_active
+from telegram_bot.core.services.claude import StreamEvent
 from telegram_bot.core.services.runtime_dispatch import (
     ChannelInputResult,
     DispatchDecision,
@@ -15,6 +17,7 @@ from telegram_bot.core.services.runtime_dispatch import (
 )
 from telegram_bot.core.services.tail_runner import TailRunner
 from telegram_bot.core.services.tmux_manager import TmuxManager, TmuxSessionState
+from telegram_bot.core.services.tmux_state import parse_state_entry
 
 
 @pytest.mark.asyncio
@@ -370,6 +373,148 @@ async def test_active_managed_topic_reports_non_success_receipt(state: str) -> N
     assert await send_to_tmux_if_active((-1001, 42), "question", source, manager)
     manager.send_direct.assert_not_awaited()
     source.answer.assert_awaited_once()
+
+
+def test_runtime_receipt_route_is_persisted_without_prompt_text(tmp_path: Path) -> None:
+    key = (-1001, 42)
+    manager = TmuxManager(tmp_path / "sessions")
+    manager._sessions[key] = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path),
+        session_id="session",
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+    )
+    manager.wire_runtime_dispatch_guard(
+        SimpleNamespace(manages=lambda _key: True, wait_timeout_seconds=1)
+    )
+    manager._remember_runtime_receipt(
+        key,
+        ChannelInputResult(
+            "binding-1",
+            "ci-1",
+            "DEFERRED",
+            "NOT_ATTEMPTED",
+            "-1001:42:700",
+        ),
+    )
+
+    raw = json.loads((tmp_path / "sessions" / "state.json").read_text(encoding="utf-8"))
+    entry = raw["-1001:42"]
+    assert "prompt" not in json.dumps(entry)
+    parsed = parse_state_entry(entry)
+    assert parsed.state is not None
+    assert parsed.state.runtime_receipts[0]["input_id"] == "ci-1"
+    assert parsed.state.runtime_receipts[0]["source_event_id"] == "-1001:42:700"
+
+
+@pytest.mark.asyncio
+async def test_runtime_receipt_without_exact_turn_cannot_authorize_output(tmp_path: Path) -> None:
+    key = (-1001, 42)
+    manager = TmuxManager(tmp_path / "sessions")
+    state = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path),
+        session_id="session",
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+    )
+    state.runtime_receipts = [
+        manager._runtime_receipt_payload(
+            ChannelInputResult(
+                "binding-1",
+                "ci-1",
+                "RUNNING",
+                "ENTER_SENT",
+                "-1001:42:700",
+            )
+        )
+    ]
+    manager._sessions[key] = state
+    manager.wire_runtime_dispatch_guard(
+        SimpleNamespace(
+            manages=lambda _key: True,
+            input_status=AsyncMock(
+                return_value=ChannelInputResult(
+                    "binding-1",
+                    "ci-1",
+                    "RUNNING",
+                    "ENTER_SENT",
+                    "-1001:42:700",
+                )
+            ),
+            wait_timeout_seconds=1,
+        )
+    )
+    publish = AsyncMock()
+
+    acknowledged = await manager._runtime_owned_event(
+        key,
+        StreamEvent("result_message", "foreign", turn_id="caz-owned"),
+        publish,
+    )
+
+    assert acknowledged is False
+    publish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_runtime_terminal_watcher_notifies_once_and_removes_route(tmp_path: Path) -> None:
+    key = (-1001, 42)
+    manager = TmuxManager(tmp_path / "sessions")
+    state = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path),
+        session_id="session",
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+    )
+    pending = ChannelInputResult(
+        "binding-1",
+        "ci-1",
+        "DEFERRED",
+        "NOT_ATTEMPTED",
+        "-1001:42:700",
+    )
+    terminal = ChannelInputResult(
+        "binding-1",
+        "ci-1",
+        "UNKNOWN",
+        "AMBIGUOUS",
+        "-1001:42:700",
+    )
+    state.runtime_receipts = [manager._runtime_receipt_payload(pending)]
+    manager._sessions[key] = state
+    manager.wire_runtime_dispatch_guard(
+        SimpleNamespace(
+            manages=lambda _key: True,
+            input_status=AsyncMock(return_value=terminal),
+            wait_timeout_seconds=1,
+        )
+    )
+    publish = AsyncMock(return_value=None)
+    manager._runtime_event_callbacks[key] = publish
+    sleeper = asyncio.create_task(asyncio.sleep(60))
+    manager._runtime_receipt_tasks["ci-1"] = sleeper
+
+    await manager._watch_runtime_receipt(key, "ci-1")
+
+    publish.assert_awaited_once()
+    assert state.runtime_receipts == []
+    await asyncio.sleep(0)
+    assert sleeper.cancelled()
 
 
 @pytest.mark.asyncio

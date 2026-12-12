@@ -23,7 +23,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +49,11 @@ class TmuxSessionState:
     model: str | None = None
     transcript_path: str | None = None
     base_mcp_config: str | None = None
+    # Runtime-owned Telegram inputs whose exact provider turn or terminal
+    # delivery still has to be published.  The entries deliberately contain
+    # only public receipt evidence (no prompt text or credentials) so they can
+    # survive bot/tail restarts without making the transcript an authority.
+    runtime_receipts: list[dict[str, object]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -91,6 +96,12 @@ def _normalize_state_dict(data: dict[str, Any]) -> dict[str, Any]:
     normalized.setdefault("model", None)
     normalized.setdefault("transcript_path", None)
     normalized.setdefault("base_mcp_config", normalized.get("mcp_config"))
+    receipts = normalized.get("runtime_receipts")
+    normalized["runtime_receipts"] = (
+        [dict(item) for item in receipts if isinstance(item, dict)]
+        if isinstance(receipts, list)
+        else []
+    )
     return normalized
 
 

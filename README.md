@@ -196,7 +196,11 @@ Notes:
   Runtime status binds the receipt to one provider turn. Transcript progress and
   final output from any other managed owner are suppressed, while rejected,
   cancelled, or ambiguous receipts are shown for that exact Telegram source and
-  are never resent automatically.
+  are never resent automatically. Pending receipt identity is persisted without
+  prompt content and is restored by normal, watchdog, and startup recovery tails;
+  every accepted input keeps its own watcher after a local wait timeout. A
+  transcript's latest turn is never used as a substitute for Runtime's exact
+  provider-turn correlation.
 
 Run in the foreground:
 

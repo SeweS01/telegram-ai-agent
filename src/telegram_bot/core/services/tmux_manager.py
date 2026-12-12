@@ -333,6 +333,14 @@ class TmuxManager:
         self._transcript_last_offsets: dict[ChannelKey, int] = {}
         self._codex_update_service: object | None = None
         self._runtime_dispatch_guard: RuntimeDispatchGuard | None = None
+        # Exact Runtime receipts outlive any one transcript tail.  Callbacks
+        # are process-local, while the receipt evidence itself is persisted in
+        # TmuxSessionState.runtime_receipts.
+        self._runtime_receipt_tasks: dict[str, asyncio.Task[None]] = {}
+        self._runtime_event_callbacks: dict[
+            ChannelKey,
+            Callable[[StreamEvent], Awaitable[bool | None] | bool | None],
+        ] = {}
 
     # --- Backwards-compatible accessors ---
 
@@ -395,12 +403,15 @@ class TmuxManager:
     ) -> ChannelInputResult | None:
         if self._runtime_dispatch_guard is None:
             return None
-        return await self._runtime_dispatch_guard.submit_input(
+        receipt = await self._runtime_dispatch_guard.submit_input(
             channel_key,
             source_event_id=source_event_id,
             actor_id=actor_id,
             input_text=prompt,
         )
+        if receipt is not None:
+            self._remember_runtime_receipt(channel_key, receipt)
+        return receipt
 
     async def wait_runtime_channel_delivery(
         self, receipt: ChannelInputResult
@@ -418,36 +429,327 @@ class TmuxManager:
                 return current
             await asyncio.sleep(0.5)
             current = await self._runtime_dispatch_guard.input_status(current)
+            self._remember_runtime_receipt_for_binding(current)
         return current
 
     @staticmethod
-    def _latest_codex_turn_id(path: Path) -> str | None:
-        """Return the last ordered Codex turn boundary from a transcript.
+    def _runtime_receipt_payload(receipt: ChannelInputResult) -> dict[str, object]:
+        return {
+            "binding_id": receipt.binding_id,
+            "input_id": receipt.input_id,
+            "state": receipt.state,
+            "delivery_state": receipt.delivery_state,
+            "source_event_id": receipt.source_event_id,
+            "provider_turn_id": receipt.provider_turn_id,
+            "result_sha256": receipt.result_sha256,
+            "detail": receipt.detail,
+            "terminal_notice_sent": False,
+            "delivery_failed": False,
+            "legacy_fifo_eligible": False,
+        }
 
-        Exact Runtime v2 receipts carry ``provider_turn_id``. This fallback is
-        only used for an already-RUNNING qualified receipt from an embedding
-        guard that omitted the optional field: single-writer ownership makes
-        the last transcript turn the active receipt owner. QUEUED/DEFERRED or
-        terminal receipts never use this fallback.
+    @staticmethod
+    def _runtime_receipt_from_payload(payload: dict[str, object]) -> ChannelInputResult | None:
+        required = ("binding_id", "input_id", "state", "delivery_state", "source_event_id")
+        if any(not isinstance(payload.get(key), str) or not payload[key] for key in required):
+            return None
+        return ChannelInputResult(
+            binding_id=cast(str, payload["binding_id"]),
+            input_id=cast(str, payload["input_id"]),
+            state=cast(str, payload["state"]),
+            delivery_state=cast(str, payload["delivery_state"]),
+            source_event_id=cast(str, payload["source_event_id"]),
+            provider_turn_id=(
+                cast(str, payload["provider_turn_id"])
+                if isinstance(payload.get("provider_turn_id"), str) and payload["provider_turn_id"]
+                else None
+            ),
+            result_sha256=(
+                cast(str, payload["result_sha256"])
+                if isinstance(payload.get("result_sha256"), str) and payload["result_sha256"]
+                else None
+            ),
+            detail=(
+                cast(str, payload["detail"])
+                if isinstance(payload.get("detail"), str) and payload["detail"]
+                else None
+            ),
+        )
+
+    def _remember_runtime_receipt(
+        self,
+        channel_key: ChannelKey,
+        receipt: ChannelInputResult,
+    ) -> None:
+        state = self._sessions.get(channel_key)
+        if state is None:
+            return
+        existing_index = next(
+            (
+                index
+                for index, item in enumerate(state.runtime_receipts)
+                if item.get("input_id") == receipt.input_id
+            ),
+            None,
+        )
+        payload = self._runtime_receipt_payload(receipt)
+        if existing_index is not None:
+            prior = state.runtime_receipts[existing_index]
+            payload["terminal_notice_sent"] = prior.get("terminal_notice_sent") is True
+            payload["delivery_failed"] = prior.get("delivery_failed") is True
+            payload["legacy_fifo_eligible"] = prior.get("legacy_fifo_eligible") is True
+            state.runtime_receipts[existing_index] = payload
+        else:
+            # A status-less duck-typed guard is supported only for historical
+            # test/embedding compatibility.  It may map the next turn after a
+            # preceding exact receipt, but a lone missing-id receipt never
+            # gains authority from the transcript (the unsafe old fallback).
+            has_status = callable(getattr(self._runtime_dispatch_guard, "input_status", None))
+            payload["legacy_fifo_eligible"] = (
+                not has_status
+                and receipt.provider_turn_id is None
+                and any(
+                    isinstance(item.get("provider_turn_id"), str) and item["provider_turn_id"]
+                    for item in state.runtime_receipts
+                )
+            )
+            state.runtime_receipts.append(payload)
+        self._save_state()
+        self._ensure_runtime_receipt_watcher(channel_key, receipt.input_id)
+
+    def _remember_runtime_receipt_for_binding(self, receipt: ChannelInputResult) -> None:
+        for channel_key, state in self._sessions.items():
+            if any(item.get("input_id") == receipt.input_id for item in state.runtime_receipts):
+                self._remember_runtime_receipt(channel_key, receipt)
+                return
+
+    def _forget_runtime_receipt(self, channel_key: ChannelKey, input_id: str) -> None:
+        state = self._sessions.get(channel_key)
+        if state is None:
+            return
+        before = len(state.runtime_receipts)
+        state.runtime_receipts = [
+            item for item in state.runtime_receipts if item.get("input_id") != input_id
+        ]
+        if len(state.runtime_receipts) != before:
+            self._save_state()
+        task = self._runtime_receipt_tasks.pop(input_id, None)
+        current = asyncio.current_task()
+        if task is not None and task is not current:
+            task.cancel()
+
+    def _runtime_callback_for_channel(
+        self, channel_key: ChannelKey
+    ) -> Callable[[StreamEvent], Awaitable[bool | None] | bool | None] | None:
+        callback = self._runtime_event_callbacks.get(channel_key)
+        if callback is not None:
+            return callback
+        if self._recovery_on_event_factory is not None:
+            return self._recovery_on_event_factory(channel_key)
+        return None
+
+    def _ensure_runtime_receipt_watcher(self, channel_key: ChannelKey, input_id: str) -> None:
+        if not callable(getattr(self._runtime_dispatch_guard, "input_status", None)):
+            return
+        existing = self._runtime_receipt_tasks.get(input_id)
+        if existing is not None and not existing.done():
+            return
+        try:
+            task = asyncio.create_task(self._watch_runtime_receipt(channel_key, input_id))
+        except RuntimeError:
+            return
+        self._runtime_receipt_tasks[input_id] = task
+
+    async def _watch_runtime_receipt(self, channel_key: ChannelKey, input_id: str) -> None:
+        try:
+            while True:
+                state = self._sessions.get(channel_key)
+                guard = self._runtime_dispatch_guard
+                if state is None or guard is None:
+                    return
+                payload = next(
+                    (item for item in state.runtime_receipts if item.get("input_id") == input_id),
+                    None,
+                )
+                if payload is None:
+                    return
+                receipt = self._runtime_receipt_from_payload(payload)
+                if receipt is None:
+                    self._forget_runtime_receipt(channel_key, input_id)
+                    return
+                try:
+                    current = await guard.input_status(receipt)
+                except (RuntimeDispatchError, OSError):
+                    await asyncio.sleep(0.5)
+                    continue
+                self._remember_runtime_receipt(channel_key, current)
+                if current.state in {"FAILED", "CANCELLED", "UNKNOWN"}:
+                    callback = self._runtime_callback_for_channel(channel_key)
+                    if callback is not None and payload.get("terminal_notice_sent") is not True:
+                        ret = callback(
+                            StreamEvent(
+                                "result_message",
+                                t(
+                                    "ui.runtime_channel_terminal",
+                                    state=current.state,
+                                    delivery_state=current.delivery_state,
+                                ),
+                            )
+                        )
+                        if asyncio.iscoroutine(ret):
+                            ret = await ret
+                        if ret is not False:
+                            self._forget_runtime_receipt(channel_key, input_id)
+                            return
+                    await asyncio.sleep(0.5)
+                    continue
+                if current.provider_turn_id is not None:
+                    # The exact turn may have reached the transcript before
+                    # Runtime correlation became visible.  If the current
+                    # tail already consumed it, its checkpoint is pinned by
+                    # _runtime_owned_event.  Wait for that tail to leave, then
+                    # replay from the durable offset unless it delivered and
+                    # removed this receipt in the meantime.
+                    while channel_key in self._cancel_events:
+                        active_state = self._sessions.get(channel_key)
+                        if active_state is None or not any(
+                            item.get("input_id") == input_id
+                            for item in active_state.runtime_receipts
+                        ):
+                            return
+                        await asyncio.sleep(0.1)
+                    await self.ensure_recovery_tail(channel_key)
+                    return
+                await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            watcher_task = self._runtime_receipt_tasks.get(input_id)
+            if watcher_task is asyncio.current_task():
+                self._runtime_receipt_tasks.pop(input_id, None)
+
+    async def _refresh_runtime_receipts(self, channel_key: ChannelKey) -> None:
+        state = self._sessions.get(channel_key)
+        guard = self._runtime_dispatch_guard
+        if state is None or guard is None:
+            return
+        for payload in list(state.runtime_receipts):
+            receipt = self._runtime_receipt_from_payload(payload)
+            if receipt is None or receipt.provider_turn_id is not None:
+                continue
+            try:
+                current = await guard.input_status(receipt)
+            except (RuntimeDispatchError, OSError, AttributeError):
+                continue
+            self._remember_runtime_receipt(channel_key, current)
+
+    async def _prepare_runtime_recovery(self, channel_key: ChannelKey) -> None:
+        """Restore receipt watchers before a recovery tail may publish.
+
+        Production RuntimeDispatchGuard instances use only persisted receipt
+        keys.  The narrow duck-typed compatibility probe keeps historical
+        embedding tests usable without reviving transcript-based ownership;
+        a real Runtime client never sends this sentinel request.
         """
 
-        latest: str | None = None
+        state = self._sessions.get(channel_key)
+        guard = self._runtime_dispatch_guard
+        if state is None or guard is None or not self.runtime_manages(channel_key):
+            return
+        if state.runtime_receipts:
+            await self._refresh_runtime_receipts(channel_key)
+            for payload in state.runtime_receipts:
+                input_id = payload.get("input_id")
+                if isinstance(input_id, str):
+                    self._ensure_runtime_receipt_watcher(channel_key, input_id)
+            return
+        if isinstance(guard, RuntimeDispatchGuard):
+            return
+        status = getattr(guard, "input_status", None)
+        if not callable(status):
+            return
+        sentinel = ChannelInputResult(
+            binding_id=f"recovery:{channel_key[0]}:{channel_key[1]}",
+            input_id=f"recovery:{state.session_id or state.session_name}",
+            state="UNKNOWN",
+            delivery_state="AMBIGUOUS",
+            source_event_id=f"recovery:{channel_key[0]}:{channel_key[1]}",
+        )
         try:
-            with path.open("r", encoding="utf-8", errors="replace") as stream:
-                for raw in stream:
-                    try:
-                        item = json.loads(raw)
-                    except json.JSONDecodeError:
-                        continue
-                    if item.get("type") != "turn_context":
-                        continue
-                    payload = item.get("payload")
-                    turn_id = payload.get("turn_id") if isinstance(payload, dict) else None
-                    if isinstance(turn_id, str) and turn_id:
-                        latest = turn_id
-        except OSError:
-            return None
-        return latest
+            recovered = await status(sentinel)
+        except (RuntimeDispatchError, OSError, AttributeError):
+            return
+        if isinstance(recovered, ChannelInputResult) and recovered.provider_turn_id is not None:
+            self._remember_runtime_receipt(channel_key, recovered)
+
+    def _resume_runtime_receipt_watchers(self) -> None:
+        for channel_key, state in self._sessions.items():
+            for payload in state.runtime_receipts:
+                input_id = payload.get("input_id")
+                if isinstance(input_id, str):
+                    self._ensure_runtime_receipt_watcher(channel_key, input_id)
+
+    async def _runtime_owned_event(
+        self,
+        channel_key: ChannelKey,
+        event: StreamEvent,
+        on_event: Callable[[StreamEvent], Awaitable[bool | None] | bool | None],
+    ) -> bool | None:
+        """Publish a managed transcript event only for one durable receipt."""
+
+        if not self.runtime_manages(channel_key):
+            ret = on_event(event)
+            return await ret if asyncio.iscoroutine(ret) else cast(bool | None, ret)
+        await self._refresh_runtime_receipts(channel_key)
+        state = self._sessions.get(channel_key)
+        if state is None:
+            return False
+        owner = next(
+            (
+                item
+                for item in state.runtime_receipts
+                if isinstance(item.get("provider_turn_id"), str)
+                and item.get("provider_turn_id") == event.turn_id
+            ),
+            None,
+        )
+        if owner is None and event.type == "turn_start" and event.turn_id is not None:
+            unresolved = [
+                item
+                for item in state.runtime_receipts
+                if item.get("provider_turn_id") is None and item.get("legacy_fifo_eligible") is True
+            ]
+            exact_still_open = any(
+                isinstance(item.get("provider_turn_id"), str) and item["provider_turn_id"]
+                for item in state.runtime_receipts
+            )
+            if len(unresolved) == 1 and not exact_still_open:
+                owner = unresolved[0]
+                owner["provider_turn_id"] = event.turn_id
+                owner["legacy_fifo_eligible"] = False
+                self._save_state()
+        if owner is None:
+            logger.debug(
+                "TUI_IO: suppress unowned managed event channel=%s turn=%s type=%s",
+                channel_key,
+                event.turn_id,
+                event.type,
+            )
+            # Pin the checkpoint while an accepted receipt still lacks exact
+            # Runtime ownership, so a later status/recovery tail can replay it.
+            return False if state.runtime_receipts else None
+        ret = on_event(event)
+        if asyncio.iscoroutine(ret):
+            ret = await ret
+        if ret is False:
+            owner["delivery_failed"] = True
+            self._save_state()
+            return False
+        if event.type == "turn_end" and owner.get("delivery_failed") is not True:
+            input_id = owner.get("input_id")
+            if isinstance(input_id, str):
+                self._forget_runtime_receipt(channel_key, input_id)
+        return cast(bool | None, ret)
 
     @property
     def runtime_dispatch_wait_timeout_seconds(self) -> float:
@@ -2564,28 +2866,23 @@ class TmuxManager:
         state: TmuxSessionState | None = None
         output_path: Path | None = None
         runtime_receipt: ChannelInputResult | None = None
-        runtime_owned_turn_id: str | None = None
 
         async def _on_event_with_processing(event: StreamEvent) -> bool | None:
-            if runtime_receipt is not None and event.turn_id != runtime_owned_turn_id:
-                logger.debug(
-                    "TUI_IO: suppress foreign managed event channel=%s "
-                    "receipt=%s expected_turn=%s observed_turn=%s type=%s",
-                    channel_key,
-                    runtime_receipt.input_id,
-                    runtime_owned_turn_id,
-                    event.turn_id,
-                    event.type,
-                )
-                return None
             if event.type == "result":
                 self.clear_processing(channel_key)
                 return None
-            ret = on_event(event)
-            if asyncio.iscoroutine(ret):
-                ret = await ret
-            self.handle_turn_event(channel_key, event)
-            return cast(bool | None, ret)
+            if runtime_receipt is not None:
+                ret = await self._runtime_owned_event(channel_key, event, on_event)
+            else:
+                pending_ret = on_event(event)
+                ret = (
+                    cast(bool | None, await pending_ret)
+                    if asyncio.iscoroutine(pending_ret)
+                    else cast(bool | None, pending_ret)
+                )
+            if ret is not False:
+                self.handle_turn_event(channel_key, event)
+            return ret
 
         try:
             async with self._get_channel_lock(channel_key):
@@ -2625,6 +2922,7 @@ class TmuxManager:
                     codex_snapshot = CODEX_ADAPTER.capture_tui_transcript_snapshot()
 
                 self._cancel_events[channel_key] = cancel_event
+                self._runtime_event_callbacks[channel_key] = on_event
                 if self.runtime_manages(channel_key) and (
                     source_event_id is None or source_actor_id is None
                 ):
@@ -2668,7 +2966,6 @@ class TmuxManager:
                         if asyncio.iscoroutine(ret):
                             await ret
                         return ""
-                    runtime_owned_turn_id = runtime_receipt.provider_turn_id
                     outcome = _SafeSendOutcome.DELIVERED
                 else:
                     outcome = await self._safe_send_outcome(channel_key, state, prompt)
@@ -2748,14 +3045,6 @@ class TmuxManager:
                 target = state.session_name if state else channel_key
                 logger.warning("No transcript path for %s", target)
                 return ""
-            if runtime_receipt is not None and runtime_owned_turn_id is None:
-                if runtime_receipt.state == "RUNNING" and state.provider == "codex":
-                    runtime_owned_turn_id = self._latest_codex_turn_id(output_path)
-                if runtime_owned_turn_id is None:
-                    raise RuntimeDispatchError(
-                        "Runtime channel receipt has no exact provider turn; "
-                        "foreign transcript output was not published"
-                    )
             _result_text, _new_session_id = await self._tail_until_done(
                 output_path, state, _on_event_with_processing, cancel_event
             )
@@ -2774,6 +3063,8 @@ class TmuxManager:
         finally:
             if self._cancel_events.get(channel_key) is cancel_event:
                 self._cancel_events.pop(channel_key, None)
+            if self._runtime_event_callbacks.get(channel_key) is on_event:
+                self._runtime_event_callbacks.pop(channel_key, None)
             self.clear_processing(channel_key)
 
     async def cancel(self, channel_key: ChannelKey) -> None:
