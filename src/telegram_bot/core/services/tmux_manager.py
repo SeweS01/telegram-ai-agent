@@ -445,6 +445,8 @@ class TmuxManager:
             "detail": receipt.detail,
             "terminal_notice_sent": False,
             "delivery_failed": False,
+            "unacked_event_keys": [],
+            "acknowledged_event_keys": [],
             "legacy_fifo_eligible": False,
         }
 
@@ -497,6 +499,18 @@ class TmuxManager:
             prior = state.runtime_receipts[existing_index]
             payload["terminal_notice_sent"] = prior.get("terminal_notice_sent") is True
             payload["delivery_failed"] = prior.get("delivery_failed") is True
+            prior_unacked = prior.get("unacked_event_keys")
+            payload["unacked_event_keys"] = (
+                [str(value) for value in prior_unacked if isinstance(value, str)]
+                if isinstance(prior_unacked, list)
+                else []
+            )
+            prior_acknowledged = prior.get("acknowledged_event_keys")
+            payload["acknowledged_event_keys"] = (
+                [str(value) for value in prior_acknowledged if isinstance(value, str)]
+                if isinstance(prior_acknowledged, list)
+                else []
+            )
             payload["legacy_fifo_eligible"] = prior.get("legacy_fifo_eligible") is True
             state.runtime_receipts[existing_index] = payload
         else:
@@ -550,6 +564,20 @@ class TmuxManager:
 
     def _ensure_runtime_receipt_watcher(self, channel_key: ChannelKey, input_id: str) -> None:
         if not callable(getattr(self._runtime_dispatch_guard, "input_status", None)):
+            return
+        state = self._sessions.get(channel_key)
+        payload = (
+            next(
+                (item for item in state.runtime_receipts if item.get("input_id") == input_id),
+                None,
+            )
+            if state is not None
+            else None
+        )
+        # Once Runtime supplied exact provider ownership, transcript recovery
+        # owns delivery.  Starting another status watcher here would cancel
+        # the very recovery tail it just created.
+        if payload is None or payload.get("provider_turn_id") is not None:
             return
         existing = self._runtime_receipt_tasks.get(input_id)
         if existing is not None and not existing.done():
@@ -610,14 +638,18 @@ class TmuxManager:
                     # _runtime_owned_event.  Wait for that tail to leave, then
                     # replay from the durable offset unless it delivered and
                     # removed this receipt in the meantime.
-                    while channel_key in self._cancel_events:
-                        active_state = self._sessions.get(channel_key)
-                        if active_state is None or not any(
-                            item.get("input_id") == input_id
-                            for item in active_state.runtime_receipts
-                        ):
-                            return
-                        await asyncio.sleep(0.1)
+                    active_tail = self._cancel_events.get(channel_key)
+                    if active_tail is not None:
+                        # Stop only the transcript reader.  Runtime already
+                        # owns and completed the native turn; no Escape,
+                        # resubmit, or provider mutation is issued here.
+                        active_tail.set()
+                        await self._wait_for_tail_exit(channel_key)
+                    active_state = self._sessions.get(channel_key)
+                    if active_state is None or not any(
+                        item.get("input_id") == input_id for item in active_state.runtime_receipts
+                    ):
+                        return
                     await self.ensure_recovery_tail(channel_key)
                     return
                 await asyncio.sleep(0.5)
@@ -738,14 +770,54 @@ class TmuxManager:
             # Pin the checkpoint while an accepted receipt still lacks exact
             # Runtime ownership, so a later status/recovery tail can replay it.
             return False if state.runtime_receipts else None
+        event_key = hashlib.sha256(
+            json.dumps(
+                {
+                    "type": event.type,
+                    "turn_id": event.turn_id,
+                    "content": event.content,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+        acknowledged = owner.get("acknowledged_event_keys")
+        acknowledged_keys = (
+            [str(value) for value in acknowledged if isinstance(value, str)]
+            if isinstance(acknowledged, list)
+            else []
+        )
+        unacked = owner.get("unacked_event_keys")
+        unacked_keys = (
+            [str(value) for value in unacked if isinstance(value, str)]
+            if isinstance(unacked, list)
+            else []
+        )
+        if event_key in acknowledged_keys:
+            if event.type == "turn_end" and not unacked_keys:
+                input_id = owner.get("input_id")
+                if isinstance(input_id, str):
+                    self._forget_runtime_receipt(channel_key, input_id)
+            return None
         ret = on_event(event)
         if asyncio.iscoroutine(ret):
             ret = await ret
         if ret is False:
-            owner["delivery_failed"] = True
+            if event_key not in unacked_keys:
+                unacked_keys.append(event_key)
+            owner["unacked_event_keys"] = unacked_keys
+            owner["delivery_failed"] = bool(unacked_keys)
             self._save_state()
             return False
-        if event.type == "turn_end" and owner.get("delivery_failed") is not True:
+        if event_key in unacked_keys:
+            unacked_keys.remove(event_key)
+        if event.type in {"result_message", "turn_end"} and event_key not in acknowledged_keys:
+            acknowledged_keys.append(event_key)
+        owner["unacked_event_keys"] = unacked_keys
+        owner["acknowledged_event_keys"] = acknowledged_keys
+        owner["delivery_failed"] = bool(unacked_keys)
+        self._save_state()
+        if event.type == "turn_end" and not unacked_keys:
             input_id = owner.get("input_id")
             if isinstance(input_id, str):
                 self._forget_runtime_receipt(channel_key, input_id)

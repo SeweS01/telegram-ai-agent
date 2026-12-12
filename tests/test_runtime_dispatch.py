@@ -518,6 +518,102 @@ async def test_runtime_terminal_watcher_notifies_once_and_removes_route(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_late_exact_status_hands_pinned_tail_to_recovery(tmp_path: Path) -> None:
+    key = (-1001, 42)
+    manager = TmuxManager(tmp_path / "sessions")
+    state = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path),
+        session_id="session",
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+    )
+    pending = ChannelInputResult("binding-1", "ci-1", "DEFERRED", "NOT_ATTEMPTED", "-1001:42:700")
+    exact = ChannelInputResult(
+        "binding-1",
+        "ci-1",
+        "COMPLETED",
+        "ENTER_SENT",
+        "-1001:42:700",
+        provider_turn_id="own-turn",
+    )
+    state.runtime_receipts = [manager._runtime_receipt_payload(pending)]
+    manager._sessions[key] = state
+    manager.wire_runtime_dispatch_guard(
+        SimpleNamespace(
+            manages=lambda _key: True,
+            input_status=AsyncMock(return_value=exact),
+            wait_timeout_seconds=1,
+        )
+    )
+    active_tail = asyncio.Event()
+    manager._cancel_events[key] = active_tail
+
+    async def finish_tail(_key: object) -> None:
+        manager._cancel_events.pop(key, None)
+
+    manager._wait_for_tail_exit = AsyncMock(side_effect=finish_tail)  # type: ignore[method-assign]
+    manager.ensure_recovery_tail = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+    await manager._watch_runtime_receipt(key, "ci-1")
+
+    assert active_tail.is_set()
+    manager._wait_for_tail_exit.assert_awaited_once_with(key)
+    manager.ensure_recovery_tail.assert_awaited_once_with(key)
+    assert state.runtime_receipts[0]["provider_turn_id"] == "own-turn"
+
+
+@pytest.mark.asyncio
+async def test_acknowledged_retry_clears_only_same_failed_event(tmp_path: Path) -> None:
+    key = (-1001, 42)
+    manager = TmuxManager(tmp_path / "sessions")
+    state = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path),
+        session_id="session",
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+    )
+    receipt = ChannelInputResult(
+        "binding-1",
+        "ci-1",
+        "COMPLETED",
+        "ENTER_SENT",
+        "-1001:42:700",
+        provider_turn_id="own-turn",
+    )
+    state.runtime_receipts = [manager._runtime_receipt_payload(receipt)]
+    manager._sessions[key] = state
+    manager.wire_runtime_dispatch_guard(
+        SimpleNamespace(
+            manages=lambda _key: True,
+            input_status=AsyncMock(return_value=receipt),
+            wait_timeout_seconds=1,
+        )
+    )
+    result = StreamEvent("result_message", "answer", turn_id="own-turn")
+
+    assert await manager._runtime_owned_event(key, result, AsyncMock(return_value=False)) is False
+    assert state.runtime_receipts[0]["delivery_failed"] is True
+    await manager._runtime_owned_event(key, result, AsyncMock(return_value=None))
+    assert state.runtime_receipts[0]["delivery_failed"] is False
+    await manager._runtime_owned_event(
+        key,
+        StreamEvent("turn_end", "", turn_id="own-turn"),
+        AsyncMock(return_value=None),
+    )
+    assert state.runtime_receipts == []
+
+
+@pytest.mark.asyncio
 async def test_ensure_exec_mode_waits_then_recycles_before_allowing_prompt() -> None:
     manager = SimpleNamespace(
         prepare_runtime_dispatch=AsyncMock(
