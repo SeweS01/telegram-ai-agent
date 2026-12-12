@@ -568,6 +568,60 @@ async def test_late_exact_status_hands_pinned_tail_to_recovery(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+async def test_late_exact_status_gracefully_hands_off_registered_tail(tmp_path: Path) -> None:
+    key = (-1001, 42)
+    manager = TmuxManager(tmp_path / "sessions")
+    state = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path),
+        session_id="session",
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+    )
+    pending = ChannelInputResult("binding-1", "ci-1", "DEFERRED", "NOT_ATTEMPTED", "-1001:42:700")
+    exact = ChannelInputResult(
+        "binding-1",
+        "ci-1",
+        "COMPLETED",
+        "ENTER_SENT",
+        "-1001:42:700",
+        provider_turn_id="own-turn",
+    )
+    state.runtime_receipts = [manager._runtime_receipt_payload(pending)]
+    manager._sessions[key] = state
+    manager.wire_runtime_dispatch_guard(
+        SimpleNamespace(
+            manages=lambda _key: True,
+            input_status=AsyncMock(return_value=exact),
+            wait_timeout_seconds=1,
+        )
+    )
+    active_tail = asyncio.Event()
+    handoff = manager._register_tail_control(key, active_tail)
+
+    async def finish_handoff(_key: object, _event: object) -> None:
+        manager._cancel_events.pop(key, None)
+        manager._forget_tail_handoff(key, active_tail)
+
+    manager._wait_for_receipt_handoff_exit = AsyncMock(  # type: ignore[method-assign]
+        side_effect=finish_handoff
+    )
+    manager.ensure_recovery_tail = AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+    await manager._watch_runtime_receipt(key, "ci-1")
+
+    assert handoff.is_set()
+    assert not active_tail.is_set()
+    manager._wait_for_receipt_handoff_exit.assert_awaited_once_with(key, active_tail)
+    manager.ensure_recovery_tail.assert_awaited_once_with(key)
+    assert state.runtime_receipts[0]["provider_turn_id"] == "own-turn"
+
+
+@pytest.mark.asyncio
 async def test_acknowledged_retry_clears_only_same_failed_event(tmp_path: Path) -> None:
     key = (-1001, 42)
     manager = TmuxManager(tmp_path / "sessions")

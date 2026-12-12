@@ -386,7 +386,7 @@ async def resume_tails(
 
         on_event = on_event_factory(channel_key)
         cancel_event = asyncio.Event()
-        manager._cancel_events[channel_key] = cancel_event
+        manager._register_tail_control(channel_key, cancel_event)
         asyncio.create_task(  # noqa: RUF006
             run_recovery_tail(manager, channel_key, state, output_path, on_event, cancel_event)
         )
@@ -456,6 +456,7 @@ async def run_recovery_tail(
         )
         if manager._cancel_events.get(channel_key) is cancel_event:
             manager._cancel_events.pop(channel_key, None)
+        manager._forget_tail_handoff(channel_key, cancel_event)
         if not cancel_event.is_set():
             # Tail died on its own (tmux death, timeout) — nothing left to
             # clear the processing flag, so drop it here. On cancel the

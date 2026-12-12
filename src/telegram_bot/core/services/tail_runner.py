@@ -98,6 +98,7 @@ class TailRunner:
     Constructed once per tail cycle. ``run()`` blocks until one of:
 
     * ``cancel_event`` is set (fast exit, drops pending events)
+    * ``handoff_event`` is set (stop reading, drain pending events)
     * ``tmux_alive`` returns False (tmux session died)
     * ``idle_exit_sec`` elapsed without any new lines (recovery tails)
     * 6h hard timeout
@@ -129,6 +130,7 @@ class TailRunner:
         save_state: Callable[[], None],
         tmux_alive: Callable[[str], bool],
         existence_deadline: float,
+        handoff_event: asyncio.Event | None = None,
         idle_exit_sec: float | None = None,
     ) -> None:
         self._channel_key = channel_key
@@ -136,6 +138,7 @@ class TailRunner:
         self._output_path = output_path
         self._on_event = on_event
         self._cancel_event = cancel_event
+        self._handoff_event = handoff_event
         self._save_state = save_state
         self._tmux_alive = tmux_alive
         self._existence_deadline = existence_deadline
@@ -180,6 +183,10 @@ class TailRunner:
             while True:
                 if self._cancel_event.is_set():
                     logger.info("Tmux tail cancelled for %s", session_name)
+                    break
+
+                if self._handoff_event is not None and self._handoff_event.is_set():
+                    logger.info("Tmux tail handoff requested for %s", session_name)
                     break
 
                 if time.monotonic() > deadline:
@@ -229,13 +236,18 @@ class TailRunner:
                     self._enqueue(event)
                 self._enqueue_pending_claude_checkpoint()
             # Signal sender to finish. On cancel we don't wait — drop pending
-            # events so /clear and kill stay snappy. On normal exit we give
-            # the sender a bounded grace period to drain, then cancel it.
+            # events so /clear and kill stay snappy. A receipt handoff must
+            # never cancel an in-flight transport callback: its outcome would
+            # become ambiguous and the pinned checkpoint could replay it.
+            # Normal exits retain the bounded drain used for dead/timed-out
+            # sessions.
             self._event_queue.put_nowait(None)
             if self._cancel_event.is_set():
                 sender_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await sender_task
+            elif self._handoff_event is not None and self._handoff_event.is_set():
+                await sender_task
             else:
                 try:
                     await asyncio.wait_for(sender_task, timeout=SENDER_DRAIN_GRACE_SEC)
@@ -269,6 +281,15 @@ class TailRunner:
                 sender_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await sender_task
+                return False
+            if self._handoff_event is not None and self._handoff_event.is_set():
+                logger.info(
+                    "Tmux tail handoff requested before transcript existed (%s)",
+                    session_name,
+                )
+                self._event_queue.put_nowait(None)
+                with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                    await asyncio.wait_for(sender_task, timeout=1.0)
                 return False
             if self._output_path.exists():
                 return True

@@ -274,6 +274,11 @@ class TmuxManager:
         self._session_name_prefix = session_name_prefix
         self._sessions: dict[ChannelKey, TmuxSessionState] = {}
         self._cancel_events: dict[ChannelKey, asyncio.Event] = {}
+        # Receipt-driven reader handoff is not a user cancellation. Keep a
+        # distinct signal so an old reader can stop while its sender drains a
+        # publication already accepted by the transport. Pairing it with the
+        # cancel identity prevents stale cleanup from touching a newer tail.
+        self._handoff_events: dict[ChannelKey, tuple[asyncio.Event, asyncio.Event]] = {}
         self._is_processing: dict[ChannelKey, bool] = {}
         self._processing_turns: dict[ChannelKey, set[str]] = {}
         self._pending_processing: dict[ChannelKey, int] = {}
@@ -640,11 +645,23 @@ class TmuxManager:
                     # removed this receipt in the meantime.
                     active_tail = self._cancel_events.get(channel_key)
                     if active_tail is not None:
-                        # Stop only the transcript reader.  Runtime already
-                        # owns and completed the native turn; no Escape,
-                        # resubmit, or provider mutation is issued here.
-                        active_tail.set()
-                        await self._wait_for_tail_exit(channel_key)
+                        control = self._handoff_events.get(channel_key)
+                        if control is not None and control[0] is active_tail:
+                            # Stop reads at the next loop boundary, but let the
+                            # sender finish its current callback and drain
+                            # already-read events. Reusing cancel_event here
+                            # makes a transport-accepted send ambiguous, then
+                            # replays it from the pinned checkpoint.
+                            control[1].set()
+                        else:
+                            # Compatibility for externally supplied/test tail
+                            # controls. Production tails register the paired
+                            # handoff before becoming visible.
+                            active_tail.set()
+                        if control is not None and control[0] is active_tail:
+                            await self._wait_for_receipt_handoff_exit(channel_key, active_tail)
+                        else:
+                            await self._wait_for_tail_exit(channel_key)
                     active_state = self._sessions.get(channel_key)
                     if active_state is None or not any(
                         item.get("input_id") == input_id for item in active_state.runtime_receipts
@@ -2993,7 +3010,7 @@ class TmuxManager:
                 if needs_codex_discovery:
                     codex_snapshot = CODEX_ADAPTER.capture_tui_transcript_snapshot()
 
-                self._cancel_events[channel_key] = cancel_event
+                self._register_tail_control(channel_key, cancel_event)
                 self._runtime_event_callbacks[channel_key] = on_event
                 if self.runtime_manages(channel_key) and (
                     source_event_id is None or source_actor_id is None
@@ -3135,6 +3152,7 @@ class TmuxManager:
         finally:
             if self._cancel_events.get(channel_key) is cancel_event:
                 self._cancel_events.pop(channel_key, None)
+            self._forget_tail_handoff(channel_key, cancel_event)
             if self._runtime_event_callbacks.get(channel_key) is on_event:
                 self._runtime_event_callbacks.pop(channel_key, None)
             self.clear_processing(channel_key)
@@ -3203,6 +3221,29 @@ class TmuxManager:
                 return
             await asyncio.sleep(0.05)
         logger.warning("Timed out waiting for tail cleanup for %s", channel_key)
+
+    def _register_tail_control(
+        self, channel_key: ChannelKey, cancel_event: asyncio.Event
+    ) -> asyncio.Event:
+        """Publish destructive-cancel and graceful-handoff controls together."""
+
+        handoff_event = asyncio.Event()
+        self._cancel_events[channel_key] = cancel_event
+        self._handoff_events[channel_key] = (cancel_event, handoff_event)
+        return handoff_event
+
+    async def _wait_for_receipt_handoff_exit(
+        self, channel_key: ChannelKey, cancel_event: asyncio.Event
+    ) -> None:
+        """Wait for a graceful reader handoff without starting a second reader."""
+
+        while self._cancel_events.get(channel_key) is cancel_event:
+            await asyncio.sleep(0.05)
+
+    def _forget_tail_handoff(self, channel_key: ChannelKey, cancel_event: asyncio.Event) -> None:
+        control = self._handoff_events.get(channel_key)
+        if control is not None and control[0] is cancel_event:
+            self._handoff_events.pop(channel_key, None)
 
     async def clear_context(self, channel_key: ChannelKey, session_manager: object) -> bool:
         async with self._get_channel_lock(channel_key):
@@ -3858,7 +3899,7 @@ class TmuxManager:
 
         on_event = self._recovery_on_event_factory(channel_key)
         cancel_event = asyncio.Event()
-        self._cancel_events[channel_key] = cancel_event
+        self._register_tail_control(channel_key, cancel_event)
         asyncio.create_task(  # noqa: RUF006
             _run_recovery_tail_impl(self, channel_key, state, output_path, on_event, cancel_event)
         )
@@ -4195,6 +4236,13 @@ class TmuxManager:
             save_state=self._save_state,
             tmux_alive=self._tmux_alive,
             existence_deadline=existence_deadline,
+            handoff_event=(
+                control[1]
+                if channel_key is not None
+                and (control := self._handoff_events.get(channel_key)) is not None
+                and control[0] is cancel_event
+                else None
+            ),
             idle_exit_sec=idle_exit_sec,
         )
         return await runner.run()
