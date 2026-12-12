@@ -450,7 +450,9 @@ class TmuxManager:
             "detail": receipt.detail,
             "terminal_notice_sent": False,
             "delivery_failed": False,
+            "delivery_uncertain": False,
             "unacked_event_keys": [],
+            "ambiguous_event_keys": [],
             "acknowledged_event_keys": [],
             "legacy_fifo_eligible": False,
         }
@@ -504,10 +506,17 @@ class TmuxManager:
             prior = state.runtime_receipts[existing_index]
             payload["terminal_notice_sent"] = prior.get("terminal_notice_sent") is True
             payload["delivery_failed"] = prior.get("delivery_failed") is True
+            payload["delivery_uncertain"] = prior.get("delivery_uncertain") is True
             prior_unacked = prior.get("unacked_event_keys")
             payload["unacked_event_keys"] = (
                 [str(value) for value in prior_unacked if isinstance(value, str)]
                 if isinstance(prior_unacked, list)
+                else []
+            )
+            prior_ambiguous = prior.get("ambiguous_event_keys")
+            payload["ambiguous_event_keys"] = (
+                [str(value) for value in prior_ambiguous if isinstance(value, str)]
+                if isinstance(prior_ambiguous, list)
                 else []
             )
             prior_acknowledged = prior.get("acknowledged_event_keys")
@@ -810,15 +819,45 @@ class TmuxManager:
             if isinstance(unacked, list)
             else []
         )
+        ambiguous = owner.get("ambiguous_event_keys")
+        ambiguous_keys = (
+            [str(value) for value in ambiguous if isinstance(value, str)]
+            if isinstance(ambiguous, list)
+            else []
+        )
+        if event_key in ambiguous_keys:
+            logger.warning(
+                "Suppressing automatic retry of ambiguous managed delivery "
+                "channel=%s turn=%s type=%s",
+                channel_key,
+                event.turn_id,
+                event.type,
+            )
+            return None
         if event_key in acknowledged_keys:
-            if event.type == "turn_end" and not unacked_keys:
+            if event.type == "turn_end" and not unacked_keys and not ambiguous_keys:
                 input_id = owner.get("input_id")
                 if isinstance(input_id, str):
                     self._forget_runtime_receipt(channel_key, input_id)
             return None
-        ret = on_event(event)
-        if asyncio.iscoroutine(ret):
-            ret = await ret
+        try:
+            ret = on_event(event)
+            if asyncio.iscoroutine(ret):
+                ret = await ret
+        except asyncio.CancelledError:
+            if event_key not in ambiguous_keys:
+                ambiguous_keys.append(event_key)
+            owner["ambiguous_event_keys"] = ambiguous_keys
+            owner["delivery_uncertain"] = True
+            self._save_state()
+            raise
+        except Exception:
+            if event_key not in ambiguous_keys:
+                ambiguous_keys.append(event_key)
+            owner["ambiguous_event_keys"] = ambiguous_keys
+            owner["delivery_uncertain"] = True
+            self._save_state()
+            raise
         if ret is False:
             if event_key not in unacked_keys:
                 unacked_keys.append(event_key)
@@ -831,10 +870,12 @@ class TmuxManager:
         if event.type in {"result_message", "turn_end"} and event_key not in acknowledged_keys:
             acknowledged_keys.append(event_key)
         owner["unacked_event_keys"] = unacked_keys
+        owner["ambiguous_event_keys"] = ambiguous_keys
         owner["acknowledged_event_keys"] = acknowledged_keys
         owner["delivery_failed"] = bool(unacked_keys)
+        owner["delivery_uncertain"] = bool(ambiguous_keys)
         self._save_state()
-        if event.type == "turn_end" and not unacked_keys:
+        if event.type == "turn_end" and not unacked_keys and not ambiguous_keys:
             input_id = owner.get("input_id")
             if isinstance(input_id, str):
                 self._forget_runtime_receipt(channel_key, input_id)

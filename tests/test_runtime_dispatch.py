@@ -1,5 +1,6 @@
 import asyncio
 import json
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, Mock
@@ -665,6 +666,88 @@ async def test_acknowledged_retry_clears_only_same_failed_event(tmp_path: Path) 
         AsyncMock(return_value=None),
     )
     assert state.runtime_receipts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "publication_error",
+    [
+        pytest.param(OSError("delivery outcome unknown"), id="exception"),
+        pytest.param(asyncio.CancelledError(), id="interruption"),
+    ],
+)
+async def test_ambiguous_delivery_survives_reload_without_automatic_retry(
+    tmp_path: Path, publication_error: BaseException
+) -> None:
+    key = (-1001, 42)
+    manager = TmuxManager(tmp_path / "sessions")
+    state = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path),
+        session_id="session",
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+    )
+    receipt = ChannelInputResult(
+        "binding-1",
+        "ci-1",
+        "COMPLETED",
+        "ENTER_SENT",
+        "-1001:42:700",
+        provider_turn_id="own-turn",
+    )
+    state.runtime_receipts = [manager._runtime_receipt_payload(receipt)]
+    manager._sessions[key] = state
+    manager.wire_runtime_dispatch_guard(
+        SimpleNamespace(
+            manages=lambda _key: True,
+            input_status=AsyncMock(return_value=receipt),
+            wait_timeout_seconds=1,
+        )
+    )
+    result = StreamEvent("result_message", "answer", turn_id="own-turn")
+
+    with pytest.raises(type(publication_error)):
+        await manager._runtime_owned_event(
+            key,
+            result,
+            AsyncMock(side_effect=publication_error),
+        )
+
+    payload = state.runtime_receipts[0]
+    assert payload["delivery_uncertain"] is True
+    assert payload["delivery_failed"] is False
+    assert len(payload["ambiguous_event_keys"]) == 1
+    assert payload["unacked_event_keys"] == []
+
+    parsed = parse_state_entry(json.loads(json.dumps(asdict(state))))
+    assert parsed.error is None
+    assert parsed.state is not None
+    state = parsed.state
+    manager._sessions[key] = state
+
+    replay = AsyncMock(return_value=None)
+    assert await manager._runtime_owned_event(key, result, replay) is None
+    replay.assert_not_awaited()
+
+    later = AsyncMock(return_value=None)
+    await manager._runtime_owned_event(
+        key,
+        StreamEvent("result_message", "later", turn_id="own-turn"),
+        later,
+    )
+    await manager._runtime_owned_event(
+        key,
+        StreamEvent("turn_end", "", turn_id="own-turn"),
+        later,
+    )
+    assert len(state.runtime_receipts) == 1
+    assert state.runtime_receipts[0]["delivery_uncertain"] is True
+    assert len(state.runtime_receipts[0]["ambiguous_event_keys"]) == 1
 
 
 @pytest.mark.asyncio
