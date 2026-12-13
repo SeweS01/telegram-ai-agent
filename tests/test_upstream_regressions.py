@@ -315,7 +315,11 @@ async def test_claude_first_run_dialogs_reach_prompt_without_accepting_no(
             "Choose the text style that looks best with your terminal\n \u276f ✔ Dark mode",
             "Security notes:\nPress Enter to continue…",
             "\u276f No, exit\n  Yes, I trust this folder",
+            "\u276f No, exit\n  Yes, I trust this folder",
+            "  No, exit\n\u276f Yes, I trust this folder",
             "Claude Code running in Bypass Permissions mode\n\u276f No, exit\n  Yes, I accept",
+            "Claude Code running in Bypass Permissions mode\n\u276f No, exit\n  Yes, I accept",
+            "Claude Code running in Bypass Permissions mode\n  No, exit\n\u276f Yes, I accept",
             "\u276f ",
         ]
     )
@@ -338,3 +342,16 @@ async def test_claude_first_run_dialogs_reach_prompt_without_accepting_no(
 
     assert ready is True
     assert actions == ["enter", "enter", "down", "enter", "down", "enter"]
+
+
+@pytest.mark.asyncio
+async def test_claude_stale_dialog_never_confirms_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    actions: list[str] = []
+    monkeypatch.setattr(capture_module, "_DIALOG_SELECTION_SETTLE_SEC", 0.0)
+    monkeypatch.setattr(
+        capture_module, "_capture_pane", lambda _: "\u276f No, exit\n  Yes, I trust this folder"
+    )
+    monkeypatch.setattr(capture_module, "_send_down", lambda _: actions.append("down"))
+    monkeypatch.setattr(capture_module, "_send_enter", lambda _: actions.append("enter"))
+    assert not await capture_module.await_prompt_ready("cc-test")
+    assert actions == ["down"]

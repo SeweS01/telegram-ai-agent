@@ -1392,3 +1392,36 @@ async def test_unknown_warning_survives_reload_until_writer_resolves(
             await manager._runtime_owned_event(key, event, sent)
         assert [c.args[0].content for c in sent.await_args_list] == ["response", ""]
     assert restored.runtime_receipts == []
+
+
+@pytest.mark.asyncio
+async def test_cold_start_uses_runtime_provider_over_stale_local_session(monkeypatch) -> None:
+    manager = SimpleNamespace(
+        prepare_runtime_dispatch=AsyncMock(
+            return_value=DispatchResult(
+                DispatchDecision.START_REQUIRED,
+                desired_provider="claude",
+                desired_model="deepseek-flash",
+            )
+        ),
+        runtime_dispatch_wait_timeout_seconds=10.0,
+        has_session_state=lambda _key: False,
+        is_active=lambda _key: False,
+        start_session=AsyncMock(return_value=True),
+    )
+    local = SimpleNamespace(
+        mode="default", cwd="/work", mcp_config="", chat_id=-1001, engine="codex", model="old"
+    )
+    monkeypatch.setattr(
+        "telegram_bot.core.handlers.streaming.choose_available_engine",
+        lambda engine: "claude" if engine == "claude" else None,
+    )
+    assert await ensure_exec_mode_ready(
+        (-1001, 42),
+        SimpleNamespace(get_topic=lambda _: SimpleNamespace(exec_mode="tmux", engine="codex")),
+        manager,
+        SimpleNamespace(_get_session=lambda _: local),
+        SimpleNamespace(message_id=7, answer=AsyncMock()),
+    )
+    kwargs = manager.start_session.await_args.kwargs
+    assert (kwargs["provider"], kwargs["model"]) == ("claude", "deepseek-flash")

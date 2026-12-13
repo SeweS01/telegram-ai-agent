@@ -577,3 +577,26 @@ def test_public_rich_sender_falls_back_when_ordered_list_restarts() -> None:
     assert decision.eligible is False
     assert decision.reason == "ordered-list-restart"
     assert decision.fallback_text == text
+
+
+def test_claude_runtime_identity_survives_partial_replay() -> None:
+    session = "bd3f3711-ed41-49e4-a6dc-ec84b3f1310e"
+    user = "23133643-3903-41cb-a21a-73d2d7f0cd02"
+    record = {
+        "type": "user",
+        "sessionId": session,
+        "uuid": user,
+        "message": {"role": "user", "content": "same text"},
+    }
+    for earlier in (True, False):
+        parser = ClaudeTranscriptParser()
+        if earlier:
+            parser.parse(json.dumps({**record, "uuid": "earlier"}))
+        events, _ = parser.parse(json.dumps(record))
+        expected = f"claude:{session}:{user}"
+        assert events[-1].turn_id == expected
+        for flag in ("isSidechain", "isMeta"):
+            other = json.dumps({**record, flag: True, "uuid": "other"})
+            assert not parser.is_turn_boundary(other)
+            assert not parser.parse(other)[0]
+        assert parser.current_turn_id == expected

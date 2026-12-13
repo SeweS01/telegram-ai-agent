@@ -126,11 +126,31 @@ async def _confirm_dialog(session_name: str, *, select_yes: bool) -> bool:
     """Confirm one dialog, moving off a fail-safe No default if needed."""
     try:
         if select_yes:
+            # First paint can precede keyboard readiness. Never press Enter
+            # while the exit option is selected, or if the screen changed.
+            await asyncio.sleep(_DIALOG_SELECTION_SETTLE_SEC)
+            initial = await asyncio.to_thread(_capture_pane, session_name)
+            target = next(
+                (
+                    choice
+                    for choice in ("Yes, I trust this folder", "Yes, I accept")
+                    if choice in initial
+                ),
+                None,
+            )
+            if target is None or "❯ No, exit" not in initial:
+                return False
             await asyncio.to_thread(_send_down, session_name)
             # Claude's TUI must render the selection change before Enter.
             # Sending Down+Enter together accepts the old No selection on
             # 2.1.325 and exits the process.
-            await asyncio.sleep(_DIALOG_SELECTION_SETTLE_SEC)
+            for _ in range(4):
+                await asyncio.sleep(_DIALOG_SELECTION_SETTLE_SEC)
+                current = await asyncio.to_thread(_capture_pane, session_name)
+                if f"❯ {target}" in current and "❯ No, exit" not in current:
+                    break
+            else:
+                return False
         await asyncio.to_thread(_send_enter, session_name)
     except subprocess.SubprocessError:
         return False
@@ -204,7 +224,9 @@ async def await_prompt_ready(
 
         await asyncio.sleep(_POLL_INTERVAL_SEC)
 
-    # Main loop exhausted — one fallback Enter, then 5s grace window.
+    # The fallback Enter is never safe while a modal is visible.
+    if is_trust_dialog(pane) or first_run_dialog(pane) or "Enter to confirm" in pane:
+        return False
     try:
         await asyncio.to_thread(_send_enter, session_name)
     except subprocess.SubprocessError:

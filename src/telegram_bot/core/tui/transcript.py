@@ -261,6 +261,8 @@ class ClaudeTranscriptParser:
 
         session_id = data.get("sessionId")
         sid = session_id if isinstance(session_id, str) else None
+        if data.get("isSidechain"):
+            return [], sid
         event_type = data.get("type")
         if event_type == "user":
             if self._local_commands.consume(data) or not _is_top_level_user(data):
@@ -268,7 +270,14 @@ class ClaudeTranscriptParser:
             events = self.flush_pending_terminal()
             events.extend(self._close_unfinished_turn())
             self._turn_seq += 1
-            self._turn_id = f"claude:{self._turn_seq}"
+            # A resumed tail may start at any byte offset. Use the same native
+            # identity as Runtime, independent of how many earlier rows we read.
+            uid = data.get("uuid")
+            self._turn_id = (
+                f"claude:{sid}:{uid}"
+                if sid and isinstance(uid, str) and uid
+                else f"claude:{self._turn_seq}"
+            )
             self._pending_end_turn_request = None
             self._ambiguous_completion = False
             self._last_terminal_request = None
@@ -448,7 +457,7 @@ def _is_native_command_envelope(content: str) -> bool:
 
 
 def _is_top_level_user(data: dict[str, Any]) -> bool:
-    if data.get("type") != "user":
+    if data.get("type") != "user" or data.get("isSidechain") or data.get("isMeta"):
         return False
     message = data.get("message")
     if not isinstance(message, dict):

@@ -392,6 +392,14 @@ async def ensure_exec_mode_ready(
         requested_engine = (
             topic_config.get_topic(thread_id).engine if thread_id is not None else engine
         )
+        if dispatch is not None:
+            # Cold starts can follow a switch while the local session still
+            # carries the previous engine and model.
+            if dispatch.desired_provider not in {"claude", "codex"} or not dispatch.desired_model:
+                await source_msg.answer(t("ui.runtime_dispatch_failed"))
+                return False
+            requested_engine = engine = dispatch.desired_provider
+            model = dispatch.desired_model
         available_engine = choose_available_engine(requested_engine)
         if available_engine is None:
             await source_msg.answer(t("ui.agent_cli_not_found"))
