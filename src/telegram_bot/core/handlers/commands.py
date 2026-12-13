@@ -237,7 +237,9 @@ async def _reset_channel(
         # catch here the RuntimeError reaches aiogram's error middleware
         # and the user sees nothing — "Новый чат" becomes a silent button.
         try:
-            reset_live = await tmux_manager.clear_context(key, session_manager)
+            reset_live = await tmux_manager.clear_context(
+                key, session_manager, acknowledge=lambda: message.answer(t("ui.control_received"))
+            )
         except RuntimeError:
             logger.warning("clear_context failed for %s", key, exc_info=True)
             await message.answer(t("ui.reset_failed"))
@@ -325,7 +327,13 @@ async def handle_cancel_command(
     key = channel_key(message)
     tmux_acted = tmux_manager.is_active(key)
     if tmux_acted:
-        await tmux_manager.cancel(key)
+        try:
+            await tmux_manager.cancel(
+                key, acknowledge=lambda: message.answer(t("ui.control_received"))
+            )
+        except RuntimeError:
+            await message.answer(t("ui.control_busy"))
+            return
     cancelled = await message_queue.cancel(key)
     if cancelled or tmux_acted:
         logger.debug("User cancelled CC processing (command) for %s", key)

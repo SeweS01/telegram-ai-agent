@@ -316,6 +316,8 @@ class TmuxManager:
         # Per-channel lock around send_direct's capture→send-keys→verify→Enter
         # sequence. Without it, two overlapping user messages race on shared
         # pane state.
+        self._shutting_down = False
+        self._generations: dict[str, int] = {}
         self._channel_locks: dict[ChannelKey, asyncio.Lock] = {}
         self._state_store = StateStore(sessions_dir / "state.json")
         # Channels whose currently-open modal has already produced a Telegram
@@ -3149,26 +3151,6 @@ class TmuxManager:
                             await ret
                         return ""
                 if runtime_receipt is not None:
-                    runtime_receipt = await self.wait_runtime_channel_delivery(runtime_receipt)
-                    if runtime_receipt.state in {"FOLLOWUP", "STEERED"}:
-                        return ""
-                    if runtime_receipt.state in {"DEFERRED", "QUEUED"}:
-                        ret = on_event(
-                            StreamEvent(
-                                "result_message",
-                                t(
-                                    "ui.runtime_channel_pending",
-                                    state=runtime_receipt.state,
-                                    delivery_state=runtime_receipt.delivery_state,
-                                ),
-                            )
-                        )
-                        if asyncio.iscoroutine(ret):
-                            await ret
-                        return ""
-                    if runtime_receipt.state not in {"QUEUED", "RUNNING", "COMPLETED"}:
-                        await self.publish_runtime_terminal(channel_key, runtime_receipt, on_event)
-                        return ""
                     outcome = _SafeSendOutcome.DELIVERED
                 else:
                     outcome = await self._safe_send_outcome(channel_key, state, prompt)
@@ -3212,37 +3194,76 @@ class TmuxManager:
                             state.session_name,
                         )
 
-                self.mark_prompt_pending(channel_key)
+                if runtime_receipt is None or runtime_receipt.state in {"RUNNING", "COMPLETED"}:
+                    self.mark_prompt_pending(channel_key)
 
-                if needs_codex_discovery and codex_snapshot is not None and not codex_discovered:
-                    try:
-                        await self._locate_codex_transcript_after_send(
-                            state,
-                            snapshot=codex_snapshot,
-                            prompt=prompt,
-                        )
-                    except RuntimeError:
-                        logger.warning(
-                            "Codex TUI transcript discovery failed after delivery; "
-                            "leaving session alive channel=%s session=%s",
-                            channel_key,
-                            state.session_name,
-                            exc_info=True,
-                        )
-                        ret = on_event(
-                            StreamEvent(
-                                "result_message",
-                                "Codex принял сообщение, но бот не смог найти transcript "
-                                "для стриминга ответа. Сессия оставлена живой; открой /tui "
-                                "или отправь следующее сообщение после завершения работы.",
+                    if (
+                        needs_codex_discovery
+                        and codex_snapshot is not None
+                        and not codex_discovered
+                    ):
+                        try:
+                            await self._locate_codex_transcript_after_send(
+                                state,
+                                snapshot=codex_snapshot,
+                                prompt=prompt,
                             )
-                        )
-                        if asyncio.iscoroutine(ret):
-                            await ret
-                        await self.close_buffer(channel_key)
-                        return ""
+                        except RuntimeError:
+                            logger.warning(
+                                "Codex TUI transcript discovery failed after delivery; "
+                                "leaving session alive channel=%s session=%s",
+                                channel_key,
+                                state.session_name,
+                                exc_info=True,
+                            )
+                            ret = on_event(
+                                StreamEvent(
+                                    "result_message",
+                                    "Codex принял сообщение, но бот не смог найти transcript "
+                                    "для стриминга ответа. Сессия оставлена живой; открой /tui "
+                                    "или отправь следующее сообщение после завершения работы.",
+                                )
+                            )
+                            if asyncio.iscoroutine(ret):
+                                await ret
+                            await self.close_buffer(channel_key)
+                            return ""
 
                 output_path = self._transcript_path_for_state(state)
+                session_id = state.session_id
+            if runtime_receipt is not None:
+                # The durable watcher continues after this short foreground wait.
+                # Never hold the lifecycle lock while waiting for correlation.
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(1.0):
+                        runtime_receipt = await self.wait_runtime_channel_delivery(runtime_receipt)
+                if (
+                    self._shutting_down
+                    or cancel_event.is_set()
+                    or self._cancel_events.get(channel_key) is not cancel_event
+                    or self._sessions.get(channel_key) is not state
+                    or state.session_id != session_id
+                ):
+                    return ""
+                if runtime_receipt.state in {"FOLLOWUP", "STEERED"}:
+                    return ""
+                if runtime_receipt.state in {"DEFERRED", "QUEUED"}:
+                    ret = on_event(
+                        StreamEvent(
+                            "result_message",
+                            t(
+                                "ui.runtime_channel_pending",
+                                state=runtime_receipt.state,
+                                delivery_state=runtime_receipt.delivery_state,
+                            ),
+                        )
+                    )
+                    if asyncio.iscoroutine(ret):
+                        await ret
+                    return ""
+                if runtime_receipt.state not in {"QUEUED", "RUNNING", "COMPLETED"}:
+                    await self.publish_runtime_terminal(channel_key, runtime_receipt, on_event)
+                    return ""
             if output_path is None:
                 target = state.session_name if state else channel_key
                 logger.warning("No transcript path for %s", target)
@@ -3270,7 +3291,32 @@ class TmuxManager:
                 self._runtime_event_callbacks.pop(channel_key, None)
             self.clear_processing(channel_key)
 
-    async def cancel(self, channel_key: ChannelKey) -> None:
+    def begin_shutdown(self) -> None:
+        self._shutting_down = True
+
+    async def _check_control(
+        self, key: ChannelKey, acknowledge: Callable[[], Awaitable[object]] | None
+    ) -> None:
+        state = self._sessions.get(key)
+        session_id = state.session_id if state else None
+        generation = self._generations.get(state.session_name) if state else None
+        if self._shutting_down or self._get_channel_lock(key).locked():
+            raise RuntimeError("session transition in progress")
+        if acknowledge is not None:
+            await acknowledge()
+        if (
+            self._shutting_down
+            or self._sessions.get(key) is not state
+            or state is None
+            or state.session_id != session_id
+            or self._generations.get(state.session_name) != generation
+            or self._get_channel_lock(key).locked()
+        ):
+            raise RuntimeError("session changed during control request")
+
+    async def cancel(
+        self, channel_key: ChannelKey, *, acknowledge: Callable[[], Awaitable[object]] | None = None
+    ) -> None:
         """Interrupt CC processing and cancel the tail loop.
 
         Sends Escape via `tmux send-keys` to interrupt the current CC
@@ -3280,6 +3326,7 @@ class TmuxManager:
         middle of a prompt delivery (send_stream's locked section) or a
         recycle/clear_context mutation.
         """
+        await self._check_control(channel_key, acknowledge)
         async with self._get_channel_lock(channel_key):
             await self._cancel_unlocked(channel_key)
 
@@ -3358,7 +3405,14 @@ class TmuxManager:
         if control is not None and control[0] is cancel_event:
             self._handoff_events.pop(channel_key, None)
 
-    async def clear_context(self, channel_key: ChannelKey, session_manager: object) -> bool:
+    async def clear_context(
+        self,
+        channel_key: ChannelKey,
+        session_manager: object,
+        *,
+        acknowledge: Callable[[], Awaitable[object]] | None = None,
+    ) -> bool:
+        await self._check_control(channel_key, acknowledge)
         async with self._get_channel_lock(channel_key):
             return await self._clear_context_unlocked(channel_key, session_manager)
 
@@ -3384,6 +3438,7 @@ class TmuxManager:
         logger.info("TUI_IO: clear_context session=%s", state.session_name)
 
         # Close buffer before cancelling the tail — see cancel() for rationale.
+        session_id = state.session_id
         await self.close_buffer(channel_key)
 
         # Unblock any active tail loop, then wait for its finally block to
@@ -3392,6 +3447,13 @@ class TmuxManager:
         if event:
             event.set()
             await self._wait_for_tail_exit(channel_key)
+
+        if (
+            self._shutting_down
+            or self._sessions.get(channel_key) is not state
+            or state.session_id != session_id
+        ):
+            raise RuntimeError("stale clear request")
 
         candidate = replace(state)
         if candidate.provider == "codex":
@@ -4212,8 +4274,9 @@ class TmuxManager:
     def remove_state(self, channel_key: ChannelKey, *, reason: str) -> None:
         self._state_store.remove(channel_key, reason=reason)
 
-    @staticmethod
-    def _commit_state(target: TmuxSessionState, source: TmuxSessionState) -> None:
+    def _commit_state(self, target: TmuxSessionState, source: TmuxSessionState) -> None:
+        name = target.session_name
+        self._generations[name] = self._generations.get(name, 0) + 1
         for field in fields(TmuxSessionState):
             setattr(target, field.name, getattr(source, field.name))
 

@@ -36,6 +36,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ui.processing_files": "⏳ Processing files...",
         "ui.new_session": "New session",
         "ui.context_cleared": "🧹 Context cleared, tmux session alive",
+        "ui.control_received": "Command received. Checking the session.",
+        "ui.control_busy": "Command skipped. The session is busy or has changed.",
         "ui.reset_failed": "❌ Couldn't reset the context. Try again in a moment.",
         "ui.topic_welcome": (
             "👋 Topic ready. Tell me what it's for — which project to run in "
@@ -326,6 +328,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "ui.processing_files": "⏳ Обрабатываю файлы...",
         "ui.new_session": "Новая сессия",
         "ui.context_cleared": "🧹 Контекст очищен, tmux-сессия жива",
+        "ui.control_received": "Команда получена. Проверяю сессию.",
+        "ui.control_busy": "Команда не выполнена. Сессия занята или уже сменилась.",
         "ui.reset_failed": "❌ Не удалось обновить контекст. Попробуй ещё раз через пару секунд.",
         "ui.topic_welcome": (
             "👋 Тема готова. Скажи, для чего она — какой проект (путь или название) и "

@@ -40,7 +40,13 @@ async def handle_cancel_cc(
     key = _callback_channel_key(message)
     tmux_acted = tmux_manager.is_active(key)
     if tmux_acted:
-        await tmux_manager.cancel(key)
+        try:
+            await tmux_manager.cancel(
+                key, acknowledge=lambda: callback.answer(t("ui.control_received"))
+            )
+        except RuntimeError:
+            await message.answer(t("ui.control_busy"))
+            return
     cancelled = await queue.cancel(key)
     acted = cancelled or tmux_acted
 
@@ -58,7 +64,8 @@ async def handle_cancel_cc(
         except Exception:
             logger.debug("Failed to remove orphaned cancel buttons", exc_info=True)
 
-    await callback.answer(t("ui.already_finished") if not acted else None)
+    if not tmux_acted:
+        await callback.answer(t("ui.already_finished") if not acted else None)
 
 
 @router.message(F.text == t("ui.btn_cancel"))
@@ -69,7 +76,13 @@ async def handle_cancel_text(
     key = channel_key(message)
     tmux_acted = tmux_manager.is_active(key)
     if tmux_acted:
-        await tmux_manager.cancel(key)
+        try:
+            await tmux_manager.cancel(
+                key, acknowledge=lambda: message.answer(t("ui.control_received"))
+            )
+        except RuntimeError:
+            await message.answer(t("ui.control_busy"))
+            return
     cancelled = await queue.cancel(key)
 
     if cancelled or tmux_acted:

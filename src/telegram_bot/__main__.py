@@ -304,6 +304,7 @@ async def _start() -> None:
     cleanup_task = asyncio.create_task(_periodic_tmp_cleanup())
 
     async def _on_shutdown() -> None:
+        tmux_manager.begin_shutdown()
         logger.info("Shutting down: cleaning up sessions...")
         cleanup_task.cancel()
         await forward_batcher.shutdown()

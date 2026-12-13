@@ -1244,3 +1244,89 @@ async def test_runtime_steered_watcher_retains_parent_without_second_publication
     manager._remember_runtime_receipt(key, terminal)
     assert [r["input_id"] for r in state.runtime_receipts] == ["ci-parent"]
     publish.assert_not_awaited()
+
+
+def _control_manager(tmp_path: Path) -> TmuxManager:
+    manager = TmuxManager(tmp_path / "sessions")
+    manager._sessions[(-1001, 42)] = TmuxSessionState(
+        session_name="managed",
+        session_dir=str(tmp_path),
+        session_id="original",
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+    )
+    return manager
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["DEFERRED", "QUEUED"])
+async def test_controls_during_pending_delivery(tmp_path: Path, monkeypatch, kind: str) -> None:
+    manager = _control_manager(tmp_path)
+    key = (-1001, 42)
+    receipt = ChannelInputResult("b", "input", kind, "NOT_ATTEMPTED", "event")
+    manager.wire_runtime_dispatch_guard(
+        SimpleNamespace(
+            manages=lambda _: True,
+            submit_input=AsyncMock(return_value=receipt),
+            wait_timeout_seconds=21600,
+        )
+    )
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+
+    async def wait(_receipt):
+        waiting.set()
+        await release.wait()
+        return receipt
+
+    monkeypatch.setattr(manager, "wait_runtime_channel_delivery", wait)
+    clear, cancel = AsyncMock(return_value=True), AsyncMock()
+    monkeypatch.setattr(manager, "_clear_context_unlocked", clear)
+    monkeypatch.setattr(manager, "_cancel_unlocked", cancel)
+    sender = asyncio.create_task(
+        manager.send_stream(
+            key,
+            "text",
+            AsyncMock(),
+            source_event_id="event",
+            source_actor_id=2,
+        )
+    )
+    ack = AsyncMock()
+    async with asyncio.timeout(2):
+        await waiting.wait()
+        assert not manager._get_channel_lock(key).locked()
+        await manager.cancel(key, acknowledge=ack)
+        await manager.clear_context(key, object(), acknowledge=ack)
+        assert ack.await_count == 2
+        release.set()
+        await sender
+    clear.assert_awaited_once()
+    cancel.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["shutdown", "replacement", "busy"])
+async def test_no_late_control(tmp_path: Path, monkeypatch, case: str) -> None:
+    manager = _control_manager(tmp_path)
+    key = (-1001, 42)
+    clear = AsyncMock()
+    monkeypatch.setattr(manager, "_clear_context_unlocked", clear)
+
+    async def ack():
+        if case == "shutdown":
+            manager.begin_shutdown()
+        elif case == "replacement":
+            state = manager._sessions[key]
+            manager._commit_state(state, state)
+
+    if case == "busy":
+        await manager._get_channel_lock(key).acquire()
+    async with asyncio.timeout(2):
+        with pytest.raises(RuntimeError):
+            await manager.clear_context(key, object(), acknowledge=ack)
+    clear.assert_not_awaited()
