@@ -186,7 +186,8 @@ def restore_all(
       Live tmux + runner_version != "tui-v1"  → warn + skip (legacy
         stream-json session from pre-migration runner; startup scan in
         `__main__.py` surfaces it to the user separately).
-      Dead tmux + tui-v1 + session_id + transcript exists
+      Dead managed tmux                      → defer to Runtime dispatch.
+      Dead unmanaged tmux + tui-v1 + session_id + transcript exists
                                              → respawn with --resume.
       Dead tmux + legacy                     → drop.
       Dead tmux + tui-v1 w/o session_id or transcript → skip.
@@ -275,6 +276,12 @@ def restore_all(
                     rv,
                 )
                 continue
+            elif not alive and is_supported_tui and manager.runtime_manages(channel_key):
+                # Runtime may have intentionally retired this process during a
+                # provider or account change. Keep the saved identity for the
+                # next prepare_dispatch, which alone can authorize a resume.
+                manager._sessions[channel_key] = state
+                logger.info("Deferring inactive managed session %s to Runtime", state.session_name)
             elif (
                 not alive
                 and is_supported_tui

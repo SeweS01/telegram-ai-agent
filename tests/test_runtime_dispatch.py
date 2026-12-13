@@ -1425,3 +1425,36 @@ async def test_cold_start_uses_runtime_provider_over_stale_local_session(monkeyp
     )
     kwargs = manager.start_session.await_args.kwargs
     assert (kwargs["provider"], kwargs["model"]) == ("claude", "deepseek-flash")
+
+
+def test_restore_never_resurrects_retired_managed_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = TmuxManager(tmp_path)
+    key = (-1001, 42)
+    transcript = tmp_path / "old.jsonl"
+    transcript.touch()
+    manager._sessions[key] = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path / "cc-n1001-42"),
+        session_id="01a14985-de09-7190-bc15-4c4c258f60b0",
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+        transcript_path=str(transcript),
+    )
+    manager._save_state()
+    manager = TmuxManager(tmp_path)
+    monkeypatch.setattr(manager, "runtime_manages", lambda channel: channel == key)
+    monkeypatch.setattr(manager, "_tmux_alive", lambda _: False)
+    module = "telegram_bot.core.services.tmux_recovery."
+    monkeypatch.setattr(module + "sanitized_tmux_environment", lambda **_: {})
+    spawn = Mock()
+    monkeypatch.setattr(module + "spawn_tmux_sync", spawn)
+    assert manager.restore_all(Mock()) == {}
+    assert manager.has_session_state(key)
+    assert not manager.is_active(key)
+    spawn.assert_not_called()
