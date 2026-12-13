@@ -223,7 +223,7 @@ class ClaudeTranscriptParser:
         self._turn_id: str | None = None
         self._local_commands = _LegacyLocalCommandTracker()
         self._boundary_local_commands = _LegacyLocalCommandTracker()
-        self._pending_end_turn_request: str | None = None
+        self._pending_empty_uuid: str | None = None
         self._pending_terminal_request: str | None = None
         self._pending_terminal_text = ""
         self._pending_terminal_reason: str | None = None
@@ -242,7 +242,7 @@ class ClaudeTranscriptParser:
     def has_unfinished_completion(self) -> bool:
         return (
             self.has_pending_terminal
-            or self._pending_end_turn_request is not None
+            or self._pending_empty_uuid is not None
             or self._ambiguous_completion
         )
 
@@ -278,13 +278,20 @@ class ClaudeTranscriptParser:
                 if sid and isinstance(uid, str) and uid
                 else f"claude:{self._turn_seq}"
             )
-            self._pending_end_turn_request = None
+            self._pending_empty_uuid = None
             self._ambiguous_completion = False
             self._last_terminal_request = None
             events.append(StreamEvent("turn_start", "", turn_id=self._turn_id))
             return events, sid
 
         if event_type == "system":
+            if (
+                data.get("subtype") == "turn_duration"
+                and self._pending_empty_uuid is not None
+                and data.get("parentUuid") == self._pending_empty_uuid
+                and not self.has_pending_terminal
+            ):
+                return self._close_unfinished_turn(), sid
             parsed = parse_jsonl_line(raw)
             if parsed is not None and parsed.kind == "status":
                 text = str(parsed.payload.get("text", ""))
@@ -348,13 +355,16 @@ class ClaudeTranscriptParser:
         if stop_reason in self._TERMINAL_REASONS:
             progress = [event for event in ordered_progress if event.type == "status"]
             if stop_reason == "end_turn" and not text:
-                self._pending_end_turn_request = request
+                # Claude may emit thinking and text separately, both
+                # labelled end_turn and without a requestId.
+                uid = data.get("uuid")
+                self._pending_empty_uuid = uid if isinstance(uid, str) else None
                 return progress, sid
             if not text:
                 self._last_terminal_request = request
                 return [*progress, *self._finish_with(_terminal_diagnostic(str(stop_reason)))], sid
 
-            self._pending_end_turn_request = None
+            self._pending_empty_uuid = None
             self._ambiguous_completion = False
             if request == self._pending_terminal_request:
                 self._pending_terminal_text = _merge_generation_text(
@@ -416,7 +426,7 @@ class ClaudeTranscriptParser:
         if turn_id is None:
             return []
         self._turn_id = None
-        self._pending_end_turn_request = None
+        self._pending_empty_uuid = None
         self._ambiguous_completion = False
         return [
             StreamEvent("result_message", content, turn_id=turn_id),

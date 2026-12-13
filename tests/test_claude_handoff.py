@@ -74,3 +74,27 @@ async def test_handoff_preserves_pending_claude_turn(
         append("assistant", answer, "end_turn")
     await read(asyncio.Event())
     assert published == [("result_message", "answer", "claude:s:u"), ("turn_end", "", "claude:s:u")]
+
+
+def test_empty_fragment_needs_matching_native_completion() -> None:
+    parser = tail_runner.ClaudeTranscriptParser()
+    parser.parse(
+        json.dumps({"type": "user", "uuid": "u", "sessionId": "s", "message": {"content": "hi"}})
+    )
+    part = {
+        "type": "assistant",
+        "uuid": "a",
+        "parentUuid": "u",
+        "sessionId": "s",
+        "message": {"content": [{"type": "thinking"}], "stop_reason": "end_turn"},
+    }
+    assert not parser.parse(json.dumps(part))[0]
+    assert parser.has_unfinished_completion
+    end = {"type": "system", "subtype": "turn_duration", "sessionId": "s", "parentUuid": "foreign"}
+    assert not parser.parse(json.dumps(end))[0]
+    events, _ = parser.parse(json.dumps({**end, "parentUuid": "a"}))
+    assert [(e.type, e.turn_id) for e in events] == [
+        ("result_message", "claude:s:u"),
+        ("turn_end", "claude:s:u"),
+    ]
+    assert not parser.parse(json.dumps({**end, "parentUuid": "a"}))[0]
