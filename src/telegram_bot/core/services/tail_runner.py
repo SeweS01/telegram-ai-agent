@@ -178,6 +178,7 @@ class TailRunner:
         if not await self._wait_for_transcript(sender_task):
             return self._result_text, self._session_id
         await asyncio.to_thread(self._rehydrate_parser)
+        transport_closed = False
 
         try:
             while True:
@@ -203,6 +204,7 @@ class TailRunner:
                         # still delivers the last events.
                         lines = await asyncio.to_thread(self._read_new_lines)
                         await self._process_lines(lines)
+                        transport_closed = True
                         break
 
                 lines = await asyncio.to_thread(self._read_new_lines)
@@ -228,10 +230,15 @@ class TailRunner:
 
                 await asyncio.sleep(POLL_INTERVAL)
         finally:
-            # A confirmed transport stop is the only safe fallback boundary
-            # for an ambiguous Claude completion. Explicit cancellation is a
-            # user action, so it must not manufacture a diagnostic answer.
-            if not self._cancel_event.is_set() and isinstance(self._parser, ClaudeTranscriptParser):
+            # Handoffs, idle exits and timeouts stop only this reader. The
+            # successor rehydrates from the last acknowledged checkpoint.
+            # Finishing here would invent a no-text reply and consume the
+            # receipt before the live Claude process returned its answer.
+            if (
+                transport_closed
+                and not self._cancel_event.is_set()
+                and isinstance(self._parser, ClaudeTranscriptParser)
+            ):
                 for event in self._parser.finish():
                     self._enqueue(event)
                 self._enqueue_pending_claude_checkpoint()
