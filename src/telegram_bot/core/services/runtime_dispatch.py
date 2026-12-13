@@ -58,6 +58,7 @@ class ChannelInputResult:
     provider_turn_id: str | None = None
     result_sha256: str | None = None
     detail: str | None = None
+    recovery_pending: bool = False
 
 
 class RuntimeDispatchGuard:
@@ -204,6 +205,7 @@ class RuntimeDispatchGuard:
             state=str(response["state"]),
             delivery_state=str(response["delivery_state"]),
             source_event_id=str(response["source_event_id"]),
+            recovery_pending=response.get("recovery_pending") is True,
             provider_turn_id=(
                 str(response["provider_turn_id"])
                 if isinstance(response.get("provider_turn_id"), str)
@@ -251,6 +253,7 @@ class RuntimeDispatchGuard:
             state=state,
             delivery_state=delivery_state,
             source_event_id=receipt.source_event_id,
+            recovery_pending=response.get("recovery_pending") is True,
             provider_turn_id=(
                 str(response["provider_turn_id"])
                 if isinstance(response.get("provider_turn_id"), str)

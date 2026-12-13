@@ -214,8 +214,9 @@ def _format_media_prompt(items: list[dict[str, Any]], comment: list[str] | None 
     lines.append("")
 
     for i, item in enumerate(items, 1):
+        if i > 1:
+            lines.append("")
         lines.append(f"{i}. {_format_media_item(item)}")
-        lines.append("")
 
     return "\n".join(lines)
 

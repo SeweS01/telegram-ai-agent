@@ -480,6 +480,8 @@ def _format_batch_prompt(messages: list[ForwardedMessage], comment: list[str] | 
         lines.append(t("cc.user_comment", comment=combined_comment))
     lines.append("")
     for i, msg in enumerate(messages, 1):
+        if i > 1:
+            lines.append("")
         # msg.text may contain HTML from unparse_entities() (e.g. <a href="...">, <b>).
         # sanitize_forwarded_content() only escapes <forwarded-data> tags, preserving HTML.
         sanitized_text = sanitize_forwarded_content(msg.text)
@@ -491,7 +493,6 @@ def _format_batch_prompt(messages: list[ForwardedMessage], comment: list[str] | 
         lines.append(f"<{delimiter}>{sanitized_text}</{delimiter}>")
         for fp in msg.file_paths:
             lines.append(t("cc.attached_file", path=fp))
-        lines.append("")
     return "\n".join(lines)
 
 

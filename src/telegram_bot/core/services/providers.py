@@ -468,7 +468,13 @@ class CodexAdapter:
 
     @classmethod
     def _prompts_match(cls, value: object, prompt: str) -> bool:
-        return cls._normalize_prompt_for_match(value) == cls._normalize_prompt_for_match(prompt)
+        if cls._normalize_prompt_for_match(value) == cls._normalize_prompt_for_match(prompt):
+            return True
+        # The managed channel may have frozen a CLI-ready prompt before hashing.
+        # Compare the observed text exactly, never normalize two distinct drafts.
+        lines = prompt.replace("\r\n", "\n").split("\n")
+        expected = "\n".join(line.rstrip(" ") for line in lines).strip(" \n\u00a0\u202f")
+        return bool(expected) and not expected.startswith("/") and value == expected
 
     @classmethod
     def _tui_user_message_text(cls, data: dict[str, Any]) -> str | None:

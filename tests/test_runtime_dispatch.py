@@ -1330,3 +1330,65 @@ async def test_no_late_control(tmp_path: Path, monkeypatch, case: str) -> None:
         with pytest.raises(RuntimeError):
             await manager.clear_context(key, object(), acknowledge=ack)
     clear.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("completed", [True, False])
+async def test_unknown_warning_survives_reload_until_writer_resolves(
+    tmp_path: Path, completed: bool
+) -> None:
+    key = (-1001, 42)
+    manager = TmuxManager(tmp_path / "sessions")
+    state = TmuxSessionState(
+        session_name="cc-n1001-42",
+        session_dir=str(tmp_path),
+        session_id="session",
+        mode="free",
+        cwd=str(tmp_path),
+        mcp_config="",
+        chat_id=-1001,
+        runner_version="codex-tui-v1",
+        provider="codex",
+    )
+    manager._sessions[key] = state
+    pending = ChannelInputResult(
+        "binding-1", "ci-1", "UNKNOWN", "AMBIGUOUS", "source-1", recovery_pending=True
+    )
+    manager._remember_runtime_receipt(key, pending)
+    warn = AsyncMock(return_value=True)
+    await manager.publish_runtime_terminal(key, pending, warn)
+    assert state.runtime_receipts[0]["terminal_notice_sent"]
+    restored = parse_state_entry(json.loads(json.dumps(asdict(state)))).state
+    assert restored is not None
+    manager._sessions[key] = restored
+    await manager.publish_runtime_terminal(key, pending, warn)
+    warn.assert_awaited_once()
+    guard = RuntimeDispatchGuard(
+        socket_path=tmp_path / "runtime.sock",
+        agent_instance_id="agent-1",
+        managed_chat_id=-1001,
+        wait_timeout_seconds=1,
+    )
+    response = dict(asdict(pending), ok=True)
+    guard._request = AsyncMock(return_value=response)  # type: ignore[method-assign]
+    assert (await guard.input_status(pending)).recovery_pending
+    response.update(recovery_pending=False)
+    if completed:
+        response.update(state="COMPLETED", provider_turn_id="own")
+    manager.wire_runtime_dispatch_guard(guard)
+    manager._runtime_event_callbacks[key] = warn
+    manager.ensure_recovery_tail = AsyncMock(return_value=True)  # type: ignore[method-assign]
+    await manager._watch_runtime_receipt(key, "ci-1")
+    warn.assert_awaited_once()
+    if completed:
+        manager.ensure_recovery_tail.assert_awaited_once_with(key)
+        sent = AsyncMock(return_value=True)
+        for event in [
+            StreamEvent("result_message", "foreign", turn_id="other"),
+            StreamEvent("result_message", "response", turn_id="own"),
+            StreamEvent("result_message", "response", turn_id="own"),
+            StreamEvent("turn_end", "", turn_id="own"),
+        ]:
+            await manager._runtime_owned_event(key, event, sent)
+        assert [c.args[0].content for c in sent.await_args_list] == ["response", ""]
+    assert restored.runtime_receipts == []

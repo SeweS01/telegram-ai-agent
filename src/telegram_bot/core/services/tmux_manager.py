@@ -450,6 +450,7 @@ class TmuxManager:
             "provider_turn_id": receipt.provider_turn_id,
             "result_sha256": receipt.result_sha256,
             "detail": receipt.detail,
+            "recovery_pending": receipt.recovery_pending,
             "terminal_notice_sent": False,
             "delivery_failed": False,
             "delivery_uncertain": False,
@@ -470,6 +471,7 @@ class TmuxManager:
             state=cast(str, payload["state"]),
             delivery_state=cast(str, payload["delivery_state"]),
             source_event_id=cast(str, payload["source_event_id"]),
+            recovery_pending=payload.get("recovery_pending") is True,
             provider_turn_id=(
                 cast(str, payload["provider_turn_id"])
                 if isinstance(payload.get("provider_turn_id"), str) and payload["provider_turn_id"]
@@ -517,7 +519,18 @@ class TmuxManager:
                 # Only the parent receipt publishes this turn's result.
                 self._forget_runtime_receipt(channel_key, receipt.input_id)
                 return
-            for key in ("state", "delivery_state", "provider_turn_id", "result_sha256", "detail"):
+            fields = (
+                "state",
+                "delivery_state",
+                "provider_turn_id",
+                "result_sha256",
+                "detail",
+                "recovery_pending",
+            )
+            if all(prior.get(key) == payload[key] for key in fields):
+                self._ensure_runtime_receipt_watcher(channel_key, receipt.input_id)
+                return
+            for key in fields:
                 prior[key] = payload[key]
         else:
             if receipt.state == "STEERED":
@@ -616,11 +629,11 @@ class TmuxManager:
             ),
             None,
         )
-        if (
-            payload is None
-            or payload.get("terminal_notice_claimed")
-            or payload.get("terminal_notice_sent")
-        ):
+        if payload is None or payload.get("state") != receipt.state:
+            return True
+        if payload.get("terminal_notice_claimed") or payload.get("terminal_notice_sent"):
+            if payload.get("terminal_notice_sent") and not payload.get("recovery_pending"):
+                self._forget_runtime_receipt(channel_key, receipt.input_id)
             return True
         payload["terminal_notice_claimed"] = True
         self._save_state()
@@ -643,7 +656,13 @@ class TmuxManager:
         if self._sessions.get(channel_key) is state and any(
             item is payload for item in state.runtime_receipts
         ):
-            self._forget_runtime_receipt(channel_key, receipt.input_id)
+            # A warning is not the answer. Preserve the checkpoint until exact
+            # ownership is proven or Runtime releases this input's writer.
+            if payload.get("recovery_pending") or payload.get("state") != receipt.state:
+                payload["terminal_notice_sent"] = True
+                self._save_state()
+            else:
+                self._forget_runtime_receipt(channel_key, receipt.input_id)
         return True
 
     async def _watch_runtime_receipt(self, channel_key: ChannelKey, input_id: str) -> None:
@@ -685,6 +704,9 @@ class TmuxManager:
                     if callback is not None and await self.publish_runtime_terminal(
                         channel_key, current, callback
                     ):
+                        if current.recovery_pending:
+                            await asyncio.sleep(2.0)
+                            continue
                         return
                     await asyncio.sleep(0.5)
                     continue
