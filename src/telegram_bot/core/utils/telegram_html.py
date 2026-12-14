@@ -278,6 +278,32 @@ def _balance_html_tags(chunk: str) -> str:
     return prefix + body + suffix
 
 
+_ENTITY_RE = re.compile(r"&(?:amp|lt|gt|quot|#\d+|#x[0-9a-fA-F]+);")
+
+
+def _split_long_line(line: str, width: int, limit: int) -> list[str]:
+    """Each message is decoded independently. Keep escaped units intact."""
+    chunks = []
+    start = 0
+    while start < len(line):
+        end = min(start + width, len(line))
+        if end < len(line):
+            amp = line.rfind("&", start, end)
+            entity = _ENTITY_RE.match(line, amp) if amp >= 0 else None
+            if entity and end < entity.end():
+                if amp > start:
+                    end = amp
+                elif entity.end() - start <= limit:
+                    # Small custom limits may leave less than one entity
+                    # after reserving the normal tag-balancing margin.
+                    end = entity.end()
+                else:
+                    raise ValueError("HTML entity exceeds message limit")
+        chunks.append(line[start:end])
+        start = end
+    return chunks
+
+
 def split_html_message(text: str, limit: int = _TG_MSG_LIMIT) -> list[str]:
     """Format *text* as Telegram HTML and split into chunks each <= *limit* chars.
 
@@ -328,11 +354,7 @@ def split_html_message(text: str, limit: int = _TG_MSG_LIMIT) -> list[str]:
                 current, current_len = [], 0
 
             if line_len > split_limit:
-                # Single line exceeds limit — fall back to character split.
-                # This may still break a tag, but only for pathologically long
-                # lines without newlines, which are rare in practice.
-                for i in range(0, line_len, split_limit):
-                    result.append(line[i : i + split_limit])
+                result.extend(_split_long_line(line, split_limit, limit))
             else:
                 current = [line]
                 current_len = line_len

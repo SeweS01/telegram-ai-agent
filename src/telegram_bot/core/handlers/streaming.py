@@ -243,16 +243,6 @@ async def send_to_tmux_if_active(
             if queued_buffer:
                 await tmux_manager.discard_last_buffer(key)
             return True
-        elif runtime_receipt is not None and runtime_receipt.state == "DEFERRED":
-            delivered = True
-            await source_msg.answer(
-                t(
-                    "ui.runtime_channel_pending",
-                    state=runtime_receipt.state,
-                    delivery_state=runtime_receipt.delivery_state,
-                ),
-                disable_notification=True,
-            )
         else:
             delivered = (
                 True if runtime_receipt is not None else await tmux_manager.send_direct(key, prompt)

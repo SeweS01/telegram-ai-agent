@@ -65,8 +65,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "It was not resent automatically."
         ),
         "ui.runtime_channel_pending": (
-            "⏳ Runtime durably accepted this exact message as {state}/{delivery_state}. "
-            "It is still queued; do not resend it."
+            "⏳ Your message is still waiting for confirmation. Please do not resend it."
         ),
         "ui.engine_starting": (
             "🔄 {engine} is starting up — please wait a few seconds before sending."
@@ -357,8 +356,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "Автоматической повторной отправки не было."
         ),
         "ui.runtime_channel_pending": (
-            "⏳ Runtime надёжно принял именно это сообщение как {state}/{delivery_state}. "
-            "Оно ещё в очереди; повторно не отправляйте."
+            "⏳ Подтверждение задерживается. Повторно отправлять сообщение не нужно."
         ),
         "ui.engine_starting": (
             "🔄 {engine} запускается — подожди несколько секунд перед отправкой."

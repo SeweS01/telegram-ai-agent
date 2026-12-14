@@ -167,6 +167,7 @@ _MODAL_DIAG_PANE_TAIL_LINES = 30
 # Same rationale as send_keys._TMUX_CMD_TIMEOUT_SEC: a hung tmux server must
 # not block callers holding the per-channel lifecycle lock forever.
 _TMUX_CMD_TIMEOUT_SEC = 10.0
+_RUNTIME_DELAY_NOTICE_SEC = 60.0
 
 
 # Tail-loop constants live in tail_runner.py (W2.3 extraction).
@@ -666,6 +667,7 @@ class TmuxManager:
         return True
 
     async def _watch_runtime_receipt(self, channel_key: ChannelKey, input_id: str) -> None:
+        warn_after = asyncio.get_running_loop().time() + _RUNTIME_DELAY_NOTICE_SEC
         try:
             while True:
                 state = self._sessions.get(channel_key)
@@ -710,6 +712,25 @@ class TmuxManager:
                         return
                     await asyncio.sleep(0.5)
                     continue
+                if (
+                    current.state in {"DEFERRED", "QUEUED"}
+                    and current.provider_turn_id is None
+                    and not payload.get("delay_notice_claimed")
+                    and asyncio.get_running_loop().time() >= warn_after
+                ):
+                    callback = self._runtime_callback_for_channel(channel_key)
+                    if callback is not None:
+                        # Keep this advisory separate from terminal delivery.
+                        payload["delay_notice_claimed"] = True
+                        self._save_state()
+                        try:
+                            result = callback(
+                                StreamEvent("result_message", t("ui.runtime_channel_pending"))
+                            )
+                            if asyncio.iscoroutine(result):
+                                await result
+                        except Exception:
+                            logger.warning("Delayed input notice failed for %s", channel_key)
                 if current.provider_turn_id is not None:
                     # The exact turn may have reached the transcript before
                     # Runtime correlation became visible.  If the current
@@ -3159,18 +3180,7 @@ class TmuxManager:
                         codex_discovered = True
                     except RuntimeError:
                         logger.warning("First managed transcript unavailable on %s", channel_key)
-                        ret = on_event(
-                            StreamEvent(
-                                "result_message",
-                                t(
-                                    "ui.runtime_channel_pending",
-                                    state=runtime_receipt.state,
-                                    delivery_state=runtime_receipt.delivery_state,
-                                ),
-                            )
-                        )
-                        if asyncio.iscoroutine(ret):
-                            await ret
+                        # The durable watcher reports delays and terminal failures.
                         return ""
                 if runtime_receipt is not None:
                     outcome = _SafeSendOutcome.DELIVERED
@@ -3270,18 +3280,7 @@ class TmuxManager:
                 if runtime_receipt.state in {"FOLLOWUP", "STEERED"}:
                     return ""
                 if runtime_receipt.state in {"DEFERRED", "QUEUED"}:
-                    ret = on_event(
-                        StreamEvent(
-                            "result_message",
-                            t(
-                                "ui.runtime_channel_pending",
-                                state=runtime_receipt.state,
-                                delivery_state=runtime_receipt.delivery_state,
-                            ),
-                        )
-                    )
-                    if asyncio.iscoroutine(ret):
-                        await ret
+                    # The durable watcher reports delays and terminal failures.
                     return ""
                 if runtime_receipt.state not in {"QUEUED", "RUNNING", "COMPLETED"}:
                     await self.publish_runtime_terminal(channel_key, runtime_receipt, on_event)

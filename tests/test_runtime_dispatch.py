@@ -226,6 +226,7 @@ async def test_active_managed_topic_never_uses_legacy_send_direct() -> None:
         prompt="exact prompt",
     )
     manager.send_direct.assert_not_awaited()
+    source.answer.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1188,7 +1189,9 @@ async def test_first_managed_input_discovers_file_before_correlation(
     )
     legacy = AsyncMock()
     monkeypatch.setattr(manager, "_safe_send_outcome", legacy)
-    await manager.send_stream(key, "first", AsyncMock(), source_event_id="event", source_actor_id=2)
+    callback = AsyncMock()
+    await manager.send_stream(key, "first", callback, source_event_id="event", source_actor_id=2)
+    callback.assert_not_awaited()
     assert order == ["discover", "wait"]
     guard.submit_input.assert_awaited_once()
     legacy.assert_not_awaited()
@@ -1458,3 +1461,31 @@ def test_restore_never_resurrects_retired_managed_engine(
     assert manager.has_session_state(key)
     assert not manager.is_active(key)
     spawn.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["DEFERRED", "QUEUED"])
+async def test_long_delay_notice_is_once_and_does_not_consume_failure(
+    tmp_path: Path, monkeypatch, kind: str
+) -> None:
+    manager = _control_manager(tmp_path)
+    key = (-1001, 42)
+    pending = ChannelInputResult("b", "input", kind, "NOT_ATTEMPTED", "event")
+    terminal = ChannelInputResult("b", "input", "UNKNOWN", "AMBIGUOUS", "event")
+    monkeypatch.setattr(manager, "_ensure_runtime_receipt_watcher", Mock())
+    monkeypatch.setattr("telegram_bot.core.services.tmux_manager._RUNTIME_DELAY_NOTICE_SEC", 0)
+    manager._remember_runtime_receipt(key, pending)
+    publish = AsyncMock(return_value=True)
+    manager._runtime_event_callbacks[key] = publish
+    manager.wire_runtime_dispatch_guard(
+        SimpleNamespace(
+            manages=lambda _: True,
+            input_status=AsyncMock(side_effect=[pending, pending, terminal]),
+        )
+    )
+    await manager._watch_runtime_receipt(key, "input")
+    events = [call.args[0].content for call in publish.await_args_list]
+    assert len(events) == 2
+    assert "Runtime" not in events[0] and kind not in events[0]
+    assert "UNKNOWN" in events[1]
+    assert not manager._sessions[key].runtime_receipts
