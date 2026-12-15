@@ -426,7 +426,7 @@ async def run_recovery_tail(
             manager.clear_processing(channel_key)
             return None
         if manager.runtime_manages(channel_key):
-            ret = await manager._runtime_owned_event(channel_key, event, on_event)
+            return await manager._runtime_owned_event(channel_key, event, on_event)
         else:
             pending_ret = on_event(event)
             ret = (

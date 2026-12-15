@@ -345,6 +345,7 @@ class TmuxManager:
         # are process-local, while the receipt evidence itself is persisted in
         # TmuxSessionState.runtime_receipts.
         self._runtime_receipt_tasks: dict[str, asyncio.Task[None]] = {}
+        self._runtime_submitting: dict[ChannelKey, int] = {}
         self._runtime_event_callbacks: dict[
             ChannelKey,
             Callable[[StreamEvent], Awaitable[bool | None] | bool | None],
@@ -411,15 +412,22 @@ class TmuxManager:
     ) -> ChannelInputResult | None:
         if self._runtime_dispatch_guard is None:
             return None
-        receipt = await self._runtime_dispatch_guard.submit_input(
-            channel_key,
-            source_event_id=source_event_id,
-            actor_id=actor_id,
-            input_text=prompt,
-        )
-        if receipt is not None:
-            self._remember_runtime_receipt(channel_key, receipt)
-        return receipt
+        # Provider output may race the reply that supplies its receipt.
+        self._runtime_submitting[channel_key] = self._runtime_submitting.get(channel_key, 0) + 1
+        try:
+            receipt = await self._runtime_dispatch_guard.submit_input(
+                channel_key,
+                source_event_id=source_event_id,
+                actor_id=actor_id,
+                input_text=prompt,
+            )
+            if receipt is not None:
+                self._remember_runtime_receipt(channel_key, receipt)
+            return receipt
+        finally:
+            self._runtime_submitting[channel_key] -= 1
+            if not self._runtime_submitting[channel_key]:
+                del self._runtime_submitting[channel_key]
 
     async def wait_runtime_channel_delivery(
         self, receipt: ChannelInputResult
@@ -888,9 +896,15 @@ class TmuxManager:
                 event.turn_id,
                 event.type,
             )
-            # Pin the checkpoint while an accepted receipt still lacks exact
-            # Runtime ownership, so a later status/recovery tail can replay it.
-            return False if state.runtime_receipts else None
+            # A retained receipt for another exact turn (including a past
+            # uncertain publication) cannot claim this row. Only a pending
+            # correlation needs the reader to revisit it.
+            if channel_key in self._runtime_submitting or any(
+                not isinstance(item.get("provider_turn_id"), str) or not item["provider_turn_id"]
+                for item in state.runtime_receipts
+            ):
+                return False
+            return None
         event_key = hashlib.sha256(
             json.dumps(
                 {
@@ -920,7 +934,21 @@ class TmuxManager:
             if isinstance(ambiguous, list)
             else []
         )
-        if event_key in ambiguous_keys:
+        # Progress is identified by its source occurrence. Equal text at
+        # different offsets is legitimate. Keep terminal and legacy evidence
+        # compatible, especially ambiguous sends from an earlier release.
+        position = event.transcript_position
+        progress = owner.get("progress_acks")
+        if not isinstance(progress, dict):
+            progress = {}
+        legacy_key = event_key
+        if position is not None:
+            event_key = hashlib.sha256(
+                f"{legacy_key}:{position[0]}:{position[1]}".encode()
+            ).hexdigest()
+            if event_key in progress:
+                return None
+        if event_key in ambiguous_keys or legacy_key in ambiguous_keys:
             logger.warning(
                 "Suppressing automatic retry of ambiguous managed delivery "
                 "channel=%s turn=%s type=%s",
@@ -930,6 +958,10 @@ class TmuxManager:
             )
             return None
         if event_key in acknowledged_keys:
+            if event.type == "turn_end":
+                # A retried progress item can re-open local processing even
+                # though this turn already closed on the first pass.
+                self.handle_turn_event(channel_key, event)
             if event.type == "turn_end" and not unacked_keys and not ambiguous_keys:
                 input_id = owner.get("input_id")
                 if isinstance(input_id, str):
@@ -960,8 +992,15 @@ class TmuxManager:
             owner["delivery_failed"] = bool(unacked_keys)
             self._save_state()
             return False
-        if event_key in unacked_keys:
-            unacked_keys.remove(event_key)
+        for key in {event_key, legacy_key}:
+            if key in unacked_keys:
+                unacked_keys.remove(key)
+        if position is not None:
+            # The durable checkpoint already protects earlier rows. Only
+            # retain hashes that a replacement reader can still encounter.
+            owner["progress_acks"] = {
+                k: end for k, end in progress.items() if isinstance(end, int) and end > state.offset
+            } | {event_key: position[0]}
         if event.type in {"result_message", "turn_end"} and event_key not in acknowledged_keys:
             acknowledged_keys.append(event_key)
         owner["unacked_event_keys"] = unacked_keys
@@ -970,6 +1009,7 @@ class TmuxManager:
         owner["delivery_failed"] = bool(unacked_keys)
         owner["delivery_uncertain"] = bool(ambiguous_keys)
         self._save_state()
+        self.handle_turn_event(channel_key, event)
         if event.type == "turn_end" and not unacked_keys and not ambiguous_keys:
             input_id = owner.get("input_id")
             if isinstance(input_id, str):
@@ -3001,17 +3041,25 @@ class TmuxManager:
             if self._sessions.get(channel_key) is not state:
                 # Session was killed/recycled between the probe and the lock.
                 return
+            if state.offset != self._transcript_last_offsets.get(channel_key):
+                return
             old_cancel = self._cancel_events.get(channel_key)
             if old_cancel is not None:
-                old_cancel.set()
+                control = self._handoff_events.get(channel_key)
+                if control is not None and control[0] is old_cancel:
+                    # A slow Telegram request is not proof the reader died.
+                    # Let it drain before any replacement reads the same row.
+                    if control[1].is_set():
+                        return
+                    control[1].set()
+                else:
+                    old_cancel.set()
                 await self._wait_for_tail_exit(channel_key, timeout=2.5)
-                if self._cancel_events.get(channel_key) is old_cancel:
-                    logger.warning(
-                        "Transcript watchdog replacing stale tail channel=%s session=%s: "
-                        "old tail did not exit before timeout",
-                        channel_key,
-                        state.session_name,
-                    )
+                if (
+                    channel_key in self._cancel_events
+                    or self._sessions.get(channel_key) is not state
+                ):
+                    return
 
             started = await self._start_recovery_tail(channel_key, state, output_path)
         if started:
@@ -3097,7 +3145,7 @@ class TmuxManager:
                 self.clear_processing(channel_key)
                 return None
             if runtime_receipt is not None:
-                ret = await self._runtime_owned_event(channel_key, event, on_event)
+                return await self._runtime_owned_event(channel_key, event, on_event)
             else:
                 pending_ret = on_event(event)
                 ret = (

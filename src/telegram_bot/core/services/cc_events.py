@@ -247,6 +247,8 @@ class StreamEvent:
     content: str
     session_id: str | None = None
     turn_id: str | None = None
+    # Stable identity for progress when a reader resumes before this JSONL row.
+    transcript_position: tuple[int, int] | None = None
 
 
 def parse_cc_event(

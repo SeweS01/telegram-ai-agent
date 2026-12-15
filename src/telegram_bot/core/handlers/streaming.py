@@ -593,7 +593,7 @@ async def _send_tmux_answer(ctx: _StreamCtx, content: str, *, label: str) -> boo
     return outcome.complete and (outcome.message_id is not None or bool(legacy_message_ids))
 
 
-async def _handle_text_event(ctx: _StreamCtx, event: StreamEvent) -> None:
+async def _handle_text_event(ctx: _StreamCtx, event: StreamEvent) -> bool | None:
     """Send verbose intermediate text as its own Telegram message."""
     if not ctx.used_tmux:
         await _format_and_send_chunks(
@@ -601,9 +601,9 @@ async def _handle_text_event(ctx: _StreamCtx, event: StreamEvent) -> None:
             event.content,
             label=f"text {ctx.channel_key}",
         )
-        return
+        return None
 
-    await _send_tmux_answer(
+    return await _send_tmux_answer(
         ctx,
         event.content,
         label=f"text {ctx.channel_key}",
@@ -913,7 +913,7 @@ async def send_streaming_response(
             if event.type == "status":
                 await _send_status_silent(ctx, event.content)
             elif event.type == "text":
-                await _handle_text_event(ctx, event)
+                return await _handle_text_event(ctx, event)
             return None
         if action == "final":
             await _close_turn_progress(event.turn_id)

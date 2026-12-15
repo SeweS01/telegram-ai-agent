@@ -457,7 +457,9 @@ class TailRunner:
                     )
                     self._warned_rotated_sids.add(new_sid)
 
-            for event in events:
+            for index, event in enumerate(events):
+                if event.type in {"turn_start", "status", "text"}:
+                    event.transcript_position = (line_end, index)
                 if event.type == "result":
                     # CC TUI transcript does not emit `result` events — this
                     # branch exists for legacy stream-json and is kept to match
